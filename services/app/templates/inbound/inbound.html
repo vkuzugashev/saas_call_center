@@ -1,0 +1,110 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-4">
+  <h1 class="h3 mb-1">Входящий звонок</h1>
+  <p class="text-muted">
+    Куда звонить, когда дозвонились на ваш городской номер, и что играть
+    пока ждут ответа. Ни одного reload: Asterisk читает эти настройки в момент
+    звонка.
+  </p>
+
+  {% if not sounds_ok %}
+    <div class="alert alert-warning">
+      Каталог звуков Asterisk (<code>{{ '/var/lib/asterisk/sounds' }}</code>)
+      недоступен консоли для записи — загрузка приветствия не сработает.
+      Проверьте том <code>./asterisk/sounds/ru</code> в compose для сервиса
+      <code>app</code>.
+    </div>
+  {% endif %}
+
+  <form method="post" enctype="multipart/form-data"
+        action="{{ url_for('inbound_bp.inbound') }}">
+    <div class="card mb-3">
+      <div class="card-header">Приветствие</div>
+      <div class="card-body">
+        {% if cfg.greeting_file %}
+          <p class="mb-2">Сейчас играет: <code>{{ cfg.greeting_file }}</code></p>
+          <div class="form-check mb-2">
+            <input class="form-check-input" type="checkbox" name="remove_greeting"
+                   id="remove_greeting" value="1">
+            <label class="form-check-label" for="remove_greeting">
+              Удалить текущее приветствие
+            </label>
+          </div>
+        {% else %}
+          <p class="text-muted">Приветствие не загружено — звонок пойдёт в
+            очередь молча.</p>
+        {% endif %}
+        <input class="form-control" type="file" name="greeting" accept=".wav,.mp3">
+        <div class="form-text">wav или mp3, до 4 МБ.</div>
+      </div>
+    </div>
+
+    <div class="card mb-3">
+      <div class="card-header">Куда звонить</div>
+      <div class="card-body">
+        <p class="text-muted small mb-2">
+          Отмеченные номера состоят в очереди <code>{{ cfg.queue_name }}</code>
+          и звонят одновременно.
+        </p>
+        {% if not extensions %}
+          <div class="alert alert-info mb-0">
+            У вас ещё нет номеров — добавьте их в разделе «Номера».
+          </div>
+        {% else %}
+          <div class="row">
+            {% for e in extensions %}
+              <div class="col-md-4 mb-2">
+                <div class="form-check">
+                  <input class="form-check-input" type="checkbox" name="target"
+                         value="{{ e.exten }}" id="t_{{ e.exten }}"
+                         {% if e.exten in members %}checked{% endif %}>
+                  <label class="form-check-label" for="t_{{ e.exten }}">
+                    <b>{{ e.exten }}</b>
+                    {% if e.fio %}<span class="text-muted">— {{ e.fio }}</span>{% endif %}
+                  </label>
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="card mb-3">
+      <div class="card-header">Если не ответили</div>
+      <div class="card-body">
+        <div class="row g-3">
+          <div class="col-md-4">
+            <label class="form-label" for="timeout">Ждать ответа</label>
+            <select class="form-select" id="timeout" name="timeout">
+              {% for t in (30, 60, 120) %}
+                <option value="{{ t }}" {% if cfg.timeout_seconds == t %}selected{% endif %}>
+                  {{ t }} секунд</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-4 d-flex align-items-end">
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" id="recording"
+                     name="recording" value="1" {% if cfg.recording %}checked{% endif %}>
+              <label class="form-check-label" for="recording">
+                Записывать разговор
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="form-text mt-2">
+          После таймаута звонок уходит на голосовую почту
+          <code>{{ cfg.voicemail_exten or '—' }}</code>.
+        </div>
+      </div>
+    </div>
+
+    <button type="submit" class="btn btn-primary">Сохранить</button>
+    <a class="btn btn-outline-secondary"
+       href="{{ url_for('extens_bp.show_extens') }}">К номерам</a>
+  </form>
+</div>
+{% endblock %}

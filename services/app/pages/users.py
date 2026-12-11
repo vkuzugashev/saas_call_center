@@ -9,6 +9,8 @@ from flask_login import current_user, login_required
 import requests
 from sqlalchemy import func, select
 from models.model import get_db, User
+from pages.auth import tenant_filter
+from pages.auth import admin_required, tenant_filter
 
 users_bp = Blueprint('users_bp', __name__, template_folder='../templates/users')
 
@@ -17,8 +19,23 @@ logger = logging.getLogger("users")
 def get_session():
     return next(get_db())
 
+
+def tenant_id():
+    return getattr(current_user, 'tenant_id', None)
+
+
+def scoped(query):
+    """Список пользователей компании (ТЗ п.3).
+
+    Без фильтра любой вошедший оператор мог видеть и редактировать учётки
+    чужих компаний, включая смену пароля.
+    """
+    return tenant_filter(query, User.tenant_id)
+
+
 @users_bp.route('/users')
 @login_required
+@admin_required
 def show_users():
     """
     Обработчик для отображения списка пользователей.
@@ -27,7 +44,7 @@ def show_users():
         Response: Ответ сервера.
     """
     with get_session() as session:
-        users = session.query(User).all()
+        users = scoped(session.query(User)).all()
         return render_template('users.html',
                                 users=users,
                                 modules = current_app.config['modules'])
@@ -35,6 +52,7 @@ def show_users():
 
 @users_bp.route('/users/new', methods=['GET', 'POST'])
 @login_required
+@admin_required
 def create_user():
     """
     Обработчик для создания нового пользователя.
@@ -56,7 +74,8 @@ def create_user():
                 return redirect(url_for('users_bp.show_users'))
             
             # Создаем нового пользователя
-            user = User(username=username, fio=fio, phone=phone)
+            user = User(username=username, fio=fio, phone=phone,
+                        tenant_id=tenant_id())
             user.set_password(password)
             user.updated_at = datetime.now()
 
@@ -76,6 +95,7 @@ def create_user():
 
 @users_bp.route('/users/edit/<int:id>', methods=['GET', 'POST'])
 @login_required
+@admin_required
 def edit_user(id):
     """
     Обработчик для редактирования пользователя.
@@ -88,7 +108,7 @@ def edit_user(id):
     """
     with get_session() as session:
         
-        user = session.get(User, id)        
+        user = scoped(session.query(User)).filter(User.id == id).first()        
         if not user:
             flash('Пользователь не найден.', 'danger')
             return redirect(url_for('users_bp.show_users'))
@@ -116,6 +136,7 @@ def edit_user(id):
 
 @users_bp.route('/users/delete/<int:id>', methods=['GET', 'POST'])
 @login_required
+@admin_required
 def delete_user(id):
     """
     Обработчик для удаления пользователя.
@@ -128,7 +149,7 @@ def delete_user(id):
     """
     with get_session() as session:
 
-        user = session.get(User, id)        
+        user = scoped(session.query(User)).filter(User.id == id).first()        
         if not user:
             flash('Пользователь не найден.', 'danger')
             return redirect(url_for('users_bp.show_users'))
@@ -153,6 +174,7 @@ def delete_user(id):
 
 @users_bp.route('/users/export_csv')
 @login_required
+@admin_required
 def users_export_csv():
     """
     Обработчик для экспорта пользователей в CSV-файл.
@@ -165,7 +187,7 @@ def users_export_csv():
     
     with get_session() as session:
         # Получаем всех пользователей
-        users = session.query(User).all()
+        users = scoped(session.query(User)).all()
         
         # Создаем строку для хранения CSV-данных
         si = StringIO()
@@ -189,6 +211,7 @@ def users_export_csv():
 
 @users_bp.route('/users/upload_csv', methods=['GET', 'POST'])
 @login_required
+@admin_required
 def users_upload_csv():
     """
     Обработчик для загрузки пользователей из CSV-файла.
@@ -241,7 +264,10 @@ def users_upload_csv():
                             password = password.strip()
 
                         # Проверяем, существует ли пользователь с таким именем
-                        existing_user = session.query(User).filter(User.username == username).first()
+                        # внутри компании
+                        existing_user = scoped(
+                            session.query(User)
+                        ).filter(User.username == username).first()
                         if existing_user:
                             # Обновляем данные существующего пользователя
                             existing_user.fio = fio
@@ -263,7 +289,8 @@ def users_upload_csv():
                             new_user = User(
                                 username=username,
                                 fio=fio,
-                                phone=phone
+                                phone=phone,
+                                tenant_id=tenant_id()
                             )
                             new_user.set_password(password)
 
@@ -272,13 +299,25 @@ def users_upload_csv():
                 # Сохраняем изменения в базу данных
                 session.commit()
                 
-                # Удалим все записи старше текущего времени кроме admin
-                admin_user = session.query(User).filter(User.username == current_app.config['MANAGER_USER']).first()                
-                if admin_user:
-                    session.query(User).filter(User.updated_at < func.now(), User.id != admin_user.id).delete()
+                # Удалим все записи старше текущего времени кроме admin.
+                # Удаление обязательно ограничено компанией: прежняя версия
+                # чистила таблицу users целиком, то есть загрузка CSV одной
+                # компанией стирала учётки всех остальных.
+                tid = tenant_id()
+                stale = session.query(User).filter(User.updated_at < func.now())
+                if tid:
+                    stale = stale.filter(User.tenant_id == tid)
                 else:
-                    # если не найден админ то удаляем всех пользователей
-                    session.query(User).filter(User.updated_at < func.now()).delete()
+                    stale = stale.filter(User.tenant_id.is_(None))
+
+                admin_user = scoped(
+                    session.query(User)
+                ).filter(User.username == current_app.config['MANAGER_USER']).first()
+                if admin_user:
+                    stale.filter(User.id != admin_user.id).delete()
+                else:
+                    # если не найден админ то удаляем пользователей компании
+                    stale.delete()
                 
                 session.commit()
 

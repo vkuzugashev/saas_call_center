@@ -38,26 +38,45 @@
 
 <h2>Сервисы</h2>
 <div class="mb-3">
+   {% if overall == 'ok' %}
+   <p class="badge bg-success">все сервисы в норме</p>
+   {% else %}
+   <p class="badge bg-warning text-dark">есть проблемы — см. таблицу</p>
+   {% endif %}
+
    {% if services %}
    <table class="table">
       <thead>
          <tr>
             <th>Сервис</th>
-            <th>Статус</th>
+            <th>Состояние</th>
+            <th>Подробности</th>
          </tr>
       </thead>
       <tbody>
-         {% for service, status in services.items() %}
+         {% for service, info in services.items() %}
          <tr>
             <td>{{ service }}</td>
             <td>
-               <input 
-                  class="form-check-input" 
-                  type="checkbox" 
-                  id="service-{{ service }}" 
-                  {% if status.startswith('Up') %}checked{% endif %}
-               >
-               <label class="form-check-label" for="service-{{ service }}">{{ status }}</label>
+               {% set st = info.status if info is mapping else info %}
+               {% if st == 'ok' %}
+               <span class="badge bg-success">ok</span>
+               {% elif st == 'degraded' %}
+               <span class="badge bg-warning text-dark">degraded</span>
+               {% elif st == 'down' %}
+               <span class="badge bg-danger">down</span>
+               {% else %}
+               <span class="badge bg-secondary">{{ st }}</span>
+               {% endif %}
+            </td>
+            <td>
+               {% if info is mapping %}
+                 {% if info.detail %}<code>{{ info.detail }}</code>{% endif %}
+                 {% if info.rejected is defined and info.rejected %}
+                   <span class="text-danger">отклонено сообщений: {{ info.rejected }}</span>
+                 {% endif %}
+                 {% if info.stored is defined %}записано: {{ info.stored}}{% endif %}
+               {% endif %}
             </td>
          </tr>
          {% endfor %}
@@ -69,3 +88,4 @@
 </div>
 
 {% endblock %}
+

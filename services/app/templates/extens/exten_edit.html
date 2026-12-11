@@ -2,17 +2,18 @@
 
 {% extends "base.html" %}
 
-{% block title %}Редактировать абонента {{ ep.id }}{% endblock %}
+{% block title %}Редактировать абонента {{ ep.exten }}{% endblock %}
 
 {% block content %}
-<h2>Редактировать SIP-абонента: {{ ep.id }}</h2>
+<h2>Редактировать SIP-абонента: {{ ep.exten }}</h2>
 
 <form method="POST">
     <div class="mb-3">
         <label for="id" class="form-label">Номер (ID)</label>
-        <input type="text" class="form-control" value="{{ ep.id }}" disabled>
-        <div class="form-text">ID абонента нельзя изменить. При необходимости удалите и создайте заново.</div>
+        <input type="text" class="form-control" value="{{ ep.exten }}" disabled>
+        <div class="form-text">Номер нельзя изменить. При необходимости удалите и создайте заново.</div>
     </div>
+
 
     <div class="mb-3">
         <label for="fio" class="form-label">ФИО</label>

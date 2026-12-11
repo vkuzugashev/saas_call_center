@@ -9,9 +9,9 @@
 
 <form method="POST">
     <div class="mb-3">
-        <label for="id" class="form-label">Номер (ID)</label>
-        <input type="text" name="id" class="form-control" id="id" placeholder="101, 200 и т.д." required pattern="\d+" title="Только цифры">
-        <div class="form-text">Внутренний номер абонента. Используется как ID, AORS и Auth.</div>
+        <label for="exten" class="form-label">Номер (ID)</label>
+        <input type="text" name="exten" class="form-control" id="exten" placeholder="101, 200 и т.д." required pattern="\d{3,5}" title="Только цифры, от 3 до 5">
+        <div class="form-text">Внутренний номер абонента. Endpoint в Asterisk будет назван &lt;компания&gt;-&lt;номер&gt;, поэтому одинаковые номера у разных компаний не конфликтуют.</div>
     </div>
 
     <div class="mb-3">

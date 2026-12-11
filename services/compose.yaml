@@ -1,5 +1,37 @@
+# SaaS мини-АТС — compose v2.
+#
+# Что изменилось против прошлой версии (ТЗ п.4):
+#   * app_pm удалён вместе с монтированием /var/run/docker.sock.
+#     Единственное, что он делал и что было нужно, — говорил «сервис лежит».
+#     Это делает healthcheck + restart: unless-stopped, и делает лучше:
+#     healthcheck смотрит не на процесс, а на то, что сервис реально делает.
+#   * у каждого сервиса есть healthcheck, а у зависимостей — condition:
+#     service_healthy. Именно из-за отсутствия depends_on у app_ami первый
+#     звонок после каждого деплоя терялся: он подключался к AMI раньше, чем
+#     MariaDB была готова отдать tenant_context_map.
+#   * start_period >= 60s у всех python-сервисов. Alpine-контейнер с Python
+#     стартует быстрее, чем поднимается MariaDB; без start_period контейнер
+#     успевает стать unhealthy и перезапуститься ещё до первой попытки.
+#
+# Healthcheck python-сервиса проверяет НЕ «процесс жив», а наличие его
+# heartbeat-ключа в Redis. Ключ живёт 30 сек и пишет сам сервис, когда у него
+# working connection. Значит unhealthy = процесс жив, но бесполезен — ровно
+# тот случай, ради которого существовал app_pm.
+
+x-heartbeat: &heartbeat
+  # $SERVICE_NAME подставляется из environment каждого сервиса.
+  # Нет ключа в Redis -> python выходит с кодом 1 -> unhealthy.
+  interval: 30s
+  timeout: 10s
+  retries: 3
+  start_period: 90s
+
+x-app-env: &app-env
+  env_file:
+    - ./.env
+
 services:
-  # === MySQL Database ===
+  # === MariaDB ===
   mariadb:
     build:
       context: ./mariadb
@@ -7,19 +39,29 @@ services:
     container_name: scc-mariadb
     env_file:
       - ./.env
+    # event_scheduler нужен событию scc_calls_partitions (подписание партиций
+    # calls). Раньше это делал app_pm; без включения события партиции
+    # кончатся через месяц и вставки начнут падать в pmax.
+    command:
+      - mariadbd
+      - --event-scheduler=ON
     ports:
       - "3306:3306"
     volumes:
-      - mariadb_data:/var/lib/mysql                      # постоянное хранилище БД
+      - mariadb_data:/var/lib/mysql
     restart: unless-stopped
-    # 🔍 Healthcheck: проверка доступности MariaDB
     healthcheck:
-      test: ["CMD", "mariadb-admin", "ping", "-h", "localhost", "-uroot", "-p$MARIADB_ROOT_PASSWORD"]
+      # mariadb-admin ping, а не SELECT 1: ping отвечает на стадии, когда
+      # таблицы ещё не готовы, и сервис считается healthy раньше времени.
+      # Здесь важна именно готовность принимать соединения с паролем.
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1", "-uroot",
+             "-p$$MARIADB_ROOT_PASSWORD"]
       interval: 10s
       timeout: 10s
       retries: 10
-      start_period: 30s
+      start_period: 60s
 
+  # === RabbitMQ ===
   rabbitmq:
     build:
       context: ./rabbitmq
@@ -27,15 +69,16 @@ services:
     container_name: scc-rabbitmq
     ports:
       - "5672:5672"
+      - "15672:15672"          # management — нужен для /health
     restart: unless-stopped
-    # 🔍 Healthcheck: проверка работоспособности RabbitMQ
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "ping", "--quiet"]
-      interval: 10s
-      timeout: 10s
+      test: ["CMD", "rabbitmq-diagnostics", "status", "--quiet"]
+      interval: 15s
+      timeout: 20s
       retries: 10
-      start_period: 30s
+      start_period: 60s
 
+  # === Redis ===
   redis:
     build:
       context: ./redis
@@ -51,63 +94,120 @@ services:
       retries: 3
       start_period: 10s
 
+
+
+  # === Asterisk ===
   asterisk:
     build:
       context: ./asterisk
       dockerfile: Dockerfile
     container_name: scc-asterisk
+    env_file:
+      - ./.env
     ports:
-      - "5060:5060/udp" 
+      - "5060:5060/udp"
       - "5038:5038"
       - "10000-10100:10000-10100/udp"
       - "8088:8088"
       - "8089:8089"
     volumes:
+      # Пароль БД не в образе и не в git: файл на хосте, сюда — только том.
+      # `make env` создаёт его из services/asterisk/etc/odbc.ini.example.
+      - ./asterisk/etc/odbc.ini:/etc/odbc.ini:ro
+      # Загружаемые приветствия компаний лежат внутри этого же каталога:
+      # /var/lib/asterisk/sounds/tenant/<tenant_id>/greeting -> на хосте
+      # ./asterisk/sounds/ru/tenant/<tenant_id>/greeting. Отдельный mount
+      # внутри уже смонтированного каталога делать нельзя — порядок
+      # монтирования в compose не гарантирован.
       - ./asterisk/sounds/ru:/var/lib/asterisk/sounds
       - asterisk_log:/var/log/asterisk
-      - asterisk_monitor:/var/spool/asterisk/monitor
+      # Записи — не общая папка. Каталог на tenant создаёт диалплан
+      # (MixMonitor), доступ к файлу отдаёт консоль только после сверки
+      # tenant_id сессии с tenant_id строки в calls.
+      - asterisk_recordings:/var/spool/asterisk/recordings
     restart: unless-stopped
-    # 🔍 Healthcheck: проверка готовности Asterisk
+    depends_on:
+      mariadb:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "asterisk", "-rx", "core show version"]
-      interval: 15s
-      timeout: 10s
-      retries: 10
-      start_period: 60s
+      # "core show version" проходит и когда Asterisk жив, а realtime-канал
+      # мёртв — тогда звонки падают, хотя healthcheck говорит "ok".
+      # Поэтому проверяем и ODBC-DSN: без него Asterisk не найдёт ни endpoint,
+      # ни очередь, ни голосовую почту.
+      test: ["CMD-SHELL",
+             "asterisk -rx 'core show version' >/dev/null 2>&1 && asterisk -rx 'odbc show' 2>&1 | grep -qi 'asterisk'"]
+      interval: 20s
+      timeout: 15s
+      retries: 5
+      start_period: 90s
 
+  # === Веб-консоль ===
   app:
-    build: 
+    build:
       context: ./app
       dockerfile: Dockerfile
     container_name: scc-app
+    environment:
+      SERVICE_NAME: app_client
     env_file:
       - ./.env
     ports:
       - "5000:5000"
+    volumes:
+      # Экран «Входящий звонок» кладёт приветствие в каталог звуков Asterisk.
+      # Тот же источник, что смонтирован в asterisk как /var/lib/asterisk/sounds,
+      # поэтому файл становится виден диалплану без перезапуска и без copy.
+      - ./asterisk/sounds/ru:/var/lib/asterisk/sounds
     depends_on:
       mariadb:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      # HTTP-проба собственного /health. 503 (есть degraded) = unhealthy,
+      # 200 = healthy. Это не «порт открыт»: /health сам считает состояние.
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=5).status==200 else 1)\" || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 90s
 
+  # === AMI -> RabbitMQ ===
   app_ami:
-    build: 
+    build:
       context: ./app_ami
       dockerfile: Dockerfile
     container_name: scc-app_ami
+    environment:
+      SERVICE_NAME: app_ami
     env_file:
       - ./.env
+    # mariadb здесь обязательна: app_ami читает tenant_context_map на каждом
+    # событии. Без depends_on он подключался к AMI раньше БД и терял первый
+    # звонок после деплоя (ТЗ п.12).
     depends_on:
       asterisk:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      <<: *heartbeat
+      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_ami') else 1)\""]
 
+  # === События каналов -> очередь calls ===
   app_call:
-    build: 
+    build:
       context: ./app_call
       dockerfile: Dockerfile
     container_name: scc-app_call
+    environment:
+      SERVICE_NAME: app_call
     env_file:
       - ./.env
     depends_on:
@@ -116,12 +216,18 @@ services:
       redis:
         condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      <<: *heartbeat
+      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_call') else 1)\""]
 
+  # === calls -> MariaDB ===
   app_db:
-    build: 
+    build:
       context: ./app_db
       dockerfile: Dockerfile
     container_name: scc-app_db
+    environment:
+      SERVICE_NAME: app_db
     env_file:
       - ./.env
     depends_on:
@@ -129,48 +235,134 @@ services:
         condition: service_healthy
       mariadb:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      <<: *heartbeat
+      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_db') else 1)\""]
 
+  # === Всплывающая карточка (WebSocket) ===
   app_new_call:
-    build: 
+    build:
       context: ./app_new_call
       dockerfile: Dockerfile
     container_name: scc-app_new_call
+    environment:
+      SERVICE_NAME: app_new_call
     env_file:
       - ./.env
+    ports:
+      - "5078:5078"
     depends_on:
       rabbitmq:
         condition: service_healthy
       mariadb:
         condition: service_healthy
-    restart: unless-stopped
-
-  app_rcv_trns:
-    build: 
-      context: ./app_rcv_trns
-      dockerfile: Dockerfile
-    container_name: scc-app_rcv_trns
-    env_file:
-      - ./.env
-    depends_on:
-      mariadb:
+      redis:
         condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      <<: *heartbeat
+      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_new_call') else 1)\""]
 
+  # === Отправка записи в SPEECH ===
   app_snd_trns:
-    build: 
+    build:
       context: ./app_snd_trns
       dockerfile: Dockerfile
     container_name: scc-app_snd_trns
+    environment:
+      SERVICE_NAME: app_snd_trns
     env_file:
       - ./.env
     depends_on:
       mariadb:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+      # Запись качается по HTTP из Asterisk — без него воркер только
+      # бесконечно не находит файлы.
+      asterisk:
+        condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      <<: *heartbeat
+      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_snd_trns') else 1)\""]
+
+  # === Получение транскрибации из SPEECH ===
+  app_rcv_trns:
+    build:
+      context: ./app_rcv_trns
+      dockerfile: Dockerfile
+    container_name: scc-app_rcv_trns
+    environment:
+      SERVICE_NAME: app_rcv_trns
+    env_file:
+      - ./.env
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      <<: *heartbeat
+      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_rcv_trns') else 1)\""]
+
+  # === Суммаризация разговора (ТЗ п.8: отдельный воркер, не функция консоли) ===
+  app_summary:
+    build:
+      context: ./app_summary
+      dockerfile: Dockerfile
+    container_name: scc-app_summary
+    environment:
+      SERVICE_NAME: app_summary
+    env_file:
+      - ./.env
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      <<: *heartbeat
+      # Проверяется heartbeat, а не «процесс жив»: при пустом LLM_API_KEY
+      # процесс работает, но саммари не делает — это degraded, не ok.
+      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_summary') else 1)\""]
+
+  # === Самостоятельная регистрация компании (ТЗ п.6.1) ===
+  app_signup:
+    build:
+      context: ./app_signup
+      dockerfile: Dockerfile
+    container_name: scc-app_signup
+    environment:
+      SERVICE_NAME: app_signup
+    env_file:
+      - ./.env
+    ports:
+      - "8890:8890"
+    # asterisk в depends_on НЕТ намеренно: signup пишет только в БД и ни разу
+    # не дёргает CLI/ARI. Зависимость от asterisk так же создала бы ложное
+    # впечатление, что ему нужно что-то перечитать.
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      <<: *heartbeat
+      # HTTP-проба /health, а не heartbeat-ключ: у signup heartbeat пишет
+      # фоновый поток, который жив и при мёртвой БД. /health проверяет именно
+      # подключение (ТЗ п.4.5 — рабочий путь, не «процесс жив»).
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8890/health', timeout=5).status==200 else 1)\" || exit 1"]
 
 volumes:
   mariadb_data:
-#  asterisk_sounds:
   asterisk_log:
-  asterisk_monitor:
+  # asterisk_monitor переименован: диалплан пишет в recordings/, а не monitor/.
+  # Старый том остаётся на хосте нетронутым — записи из прошлых звонков.
+  asterisk_recordings:

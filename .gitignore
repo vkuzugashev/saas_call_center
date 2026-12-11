@@ -167,12 +167,27 @@ calls.db:
 beta_test/
 
 tree.txt
-scripts/users_old.csv
-scripts/users.csv
-services/asterisk/conf/users.conf
-services/asterisk/conf/users_extensions.conf
+
+# Секреты и сгенерированные файлы.
+#
+# services/asterisk/etc/odbc.ini раньше был ЗАКОММИЧЕН вместе с паролем
+# БД (Password = panama). Убран из индекса; в репозитории остаётся только
+# etc/odbc.ini.example, а рабочий файл создаёт `make env`.
+#
+# Ссылку на panama из истории это НЕ вычищает — пароль в БД нужно менять,
+# а не прятать (см. README, раздел «Секреты»).
+services/asterisk/etc/odbc.ini
+services/.env
+
+# Устарело: эти файлы больше не генерируются (scripts/build_users.py удалён,
+# conf/users.conf и conf/queue_operators.conf убраны из репозитория).
+# scripts/users_old.csv
+# scripts/users.csv
+# services/asterisk/conf/users.conf
+# services/asterisk/conf/users_extensions.conf
 services/asterisk/certs/ca.crt
 services/asterisk/certs/ca.key
 services/asterisk/certs/server.crt
 services/asterisk/certs/server.csr
 services/asterisk/certs/server.key
+

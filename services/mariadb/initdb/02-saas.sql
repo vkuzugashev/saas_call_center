@@ -1,0 +1,205 @@
+-- ============================================================================
+-- 02-saas.sql — таблицы SaaS-слоя (наши, не Asterisk).
+--
+-- variant "наполняет" (ТЗ п.10): таблицы extensions НЕТ. Входящий звонок
+-- маршрутизируется статическим generic-диалпланом, который читает эти таблицы
+-- через func_odbc в момент звонка. dialplan reload не нужен.
+-- ============================================================================
+
+SET NAMES utf8mb4;
+
+-- ------------------------------------------------------------ trunk_providers
+-- Справочник операторов связи (ТЗ п.7, экран 3): «выпадающий список — ваш,
+-- не клиентский». Клиент выбирает провайдера из готового списка; своего
+-- добавить не может — это означает правку pjsip.conf (identify по домену),
+-- а она остаётся операцией оператора площадки.
+CREATE TABLE trunk_providers (
+    id         INT          NOT NULL AUTO_INCREMENT,
+    name       VARCHAR(100) NOT NULL,
+    host       VARCHAR(200) NOT NULL,          -- sip.mango-office.ru
+    port       INT          NOT NULL DEFAULT 5060,
+    scheme     VARCHAR(10)  NOT NULL DEFAULT 'sip',
+    allow      VARCHAR(100) NOT NULL DEFAULT 'alaw,ulaw',
+    active     TINYINT(1)   NOT NULL DEFAULT 1,
+    created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+                           ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_tp_name (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Демо-запись, чтобы выпадающий список на экране 3 был не пустым до того,
+-- как площадка внесёт своих провайдеров. Реальные данные — правкой таблицы.
+INSERT INTO trunk_providers (name, host, port, scheme, allow)
+VALUES ('Mango Office', 'sip.mango-office.ru', 5060, 'sip', 'alaw,ulaw'),
+       ('SIP Club', 'sip.sipclub.ru', 5060, 'sip', 'alaw,ulaw,g729'),
+       ('Local test trunk', 'asterisk', 5060, 'sip', 'alaw,ulaw,opus')
+ON DUPLICATE KEY UPDATE host = VALUES(host);
+
+-- ---------------------------------------------------------------------- users
+-- Раньше таблицу создавал init_db() из app_client через create_all. Теперь она
+-- здесь: в регистрации компании участвуют ДВА сервиса (app_signup пишет
+-- учётку администратора компании, app_client — операторов), и второй не должен
+-- зависеть от того, успел ли первый поднять схему. init_db() оставил
+-- CREATE TABLE IF NOT EXISTS только для запуска вне Docker.
+CREATE TABLE IF NOT EXISTS users (
+    id              INT          NOT NULL AUTO_INCREMENT,
+    tenant_id       VARCHAR(32)  DEFAULT NULL,   -- NULL = технический админ
+    username        VARCHAR(50)  NOT NULL,
+    fio             VARCHAR(200) NOT NULL DEFAULT '',
+    phone           VARCHAR(11)  NOT NULL DEFAULT '',
+    password_hash   VARCHAR(256) NOT NULL,
+    -- Роль отдельным полем, а не сравнением username == 'admin': администратор
+    -- компании, созданный при регистрации, входит по email, и проверка по имени
+    -- навсегда закрыла бы ему доступ к собственным номерам и транкам.
+    is_admin        TINYINT(1)   NOT NULL DEFAULT 0,
+    updated_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                 ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_users_username (username),
+    KEY idx_users_tenant_id (tenant_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ------------------------------------------------------------- call_categories
+-- Справочник категорий звонков (был создан SQLAlchemy-ом, теперь здесь:
+-- на него ссылается calls.category_id и на нём считается доля проблемных).
+CREATE TABLE call_categories (
+    id   INT          NOT NULL AUTO_INCREMENT,
+    name VARCHAR(100) NOT NULL,
+    -- updated_at есть: модель CallCategory наследует Base, который её добавляет.
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                         ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT INTO call_categories (id, name)
+VALUES (1, 'Продажа'), (2, 'Претензия'), (3, 'Техническая поддержка'),
+       (4, 'Консультация')
+ON DUPLICATE KEY UPDATE name = VALUES(name);
+
+-- ------------------------------------------------------------------- tenants
+CREATE TABLE tenants (
+    id                 VARCHAR(32)  NOT NULL,            -- slug: acme
+    name               VARCHAR(200) NOT NULL,
+    plan               ENUM('free','pro','premium') NOT NULL DEFAULT 'free',
+    status             ENUM('trial','active','suspended') NOT NULL DEFAULT 'trial',
+    max_extensions     INT          NOT NULL DEFAULT 5,
+    max_trunks         INT          NOT NULL DEFAULT 1,
+    monthly_call_limit INT          NOT NULL DEFAULT 100,
+    email              VARCHAR(200) DEFAULT NULL,
+    created_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                     ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_tenants_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ---------------------------------------------------------- tenant_context_map
+-- ДВЕ КОЛОНКИ (ТЗ п.3): context -> tenant_id. Заполняется при регистрации.
+-- app_ami берёт Context из события Newchannel и по этой таблице ставит
+-- tenant_id. Если контекста нет в карте — событие уходит без tenant_id и
+-- app_db его ОТКЛОНЯЕТ (не пишет молча в 'system').
+CREATE TABLE tenant_context_map (
+    context   VARCHAR(80) NOT NULL,
+    tenant_id VARCHAR(32) NOT NULL,
+    PRIMARY KEY (context),
+    KEY idx_tcm_tenant_id (tenant_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- -------------------------------------------------------------- tenant_did_map
+-- Городской номер (DID) -> tenant. Читается диалпланом через func_odbc.
+CREATE TABLE tenant_did_map (
+    did       VARCHAR(24) NOT NULL,
+    tenant_id VARCHAR(32) NOT NULL,
+    trunk_endpoint VARCHAR(80) DEFAULT NULL,
+    created_at DATETIME   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (did),
+    KEY idx_tdm_tenant_id (tenant_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ---------------------------------------------------------- tenant_extensions
+-- Справочник внутренних номеров tenant-а. endpoint_id = "<tenant>-<exten>",
+-- поэтому endpoint-ы разных tenant-ов не конфликтуют в ps_endpoints.
+--
+-- fio/department держатся ЗДЕСЬ, а не в ps_endpoints: у sorcery нет таких
+-- полей endpoint-а, и колонка в ps_endpoints — это либо «Could not find
+-- option suitable for category», либо молча игнорируемый мусор.
+-- ps_endpoints остаётся таблицей Asterisk, человекочитаемые поля — наши.
+CREATE TABLE tenant_extensions (
+    tenant_id      VARCHAR(32) NOT NULL,
+    exten          VARCHAR(5)  NOT NULL,
+    endpoint_id    VARCHAR(80) NOT NULL,
+    username       VARCHAR(80) NOT NULL,
+    password       VARCHAR(16) NOT NULL,
+    callerid       VARCHAR(80) NOT NULL,
+    fio            VARCHAR(200) NOT NULL DEFAULT '',
+    department     VARCHAR(100) NOT NULL DEFAULT '',
+    webrtc_enabled TINYINT(1)  NOT NULL DEFAULT 1,
+    is_trunk       TINYINT(1)  NOT NULL DEFAULT 0,
+    -- Только для is_trunk=1: ссылка на справочник площадки. Держим её здесь,
+    -- а не в ps_endpoints: у sorcery нет поля «провайдер», а экрану «Транки»
+    -- нужно показывать имя провайдера рядом с номером.
+    provider_id    INT         DEFAULT NULL,
+    created_at     DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at     DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP
+                              ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, exten),
+    UNIQUE KEY uq_te_endpoint_id (endpoint_id),
+    KEY idx_te_tenant_id (tenant_id),
+    KEY idx_te_department (tenant_id, department)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ------------------------------------------------------- tenant_inbound_config
+-- ЗАМЕНА «строки в realtime extensions» (ТЗ п.6.1/экран 2) для варианта
+-- «наполняет»: одна строка на tenant, читается диалпланом в момент звонка.
+-- greeting_file — путь без префикса sounds/ и без расширения,
+-- например "tenant/acme/greeting".
+CREATE TABLE tenant_inbound_config (
+    tenant_id       VARCHAR(32)  NOT NULL,
+    queue_name      VARCHAR(128) NOT NULL,
+    greeting_file   VARCHAR(255) NOT NULL,
+    timeout_seconds INT          NOT NULL DEFAULT 60,
+    voicemail_exten VARCHAR(24)  DEFAULT NULL,
+    recording       TINYINT(1)   NOT NULL DEFAULT 1,
+    updated_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                 ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ----------------------------------------------------------- tenant_contacts
+-- Справочник клиентов tenant-а (ТЗ п.9). Дедупликация по (tenant_id, phone).
+CREATE TABLE tenant_contacts (
+    id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    tenant_id  VARCHAR(32)     NOT NULL,
+    phone      VARCHAR(24)     NOT NULL,
+    name       VARCHAR(200)    NOT NULL,
+    email      VARCHAR(200)    DEFAULT NULL,
+    tags       VARCHAR(255)    DEFAULT NULL,
+    created_at DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP
+                              ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_tc_tenant_phone (tenant_id, phone),
+    KEY idx_tc_tenant_id (tenant_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ------------------------------------------------------- call_transcriptions
+-- Текст транскрибации НЕ в calls (ТЗ п.8): 10-50 КБ на звонок.
+CREATE TABLE call_transcriptions (
+    call_id        BIGINT UNSIGNED NOT NULL,
+    tenant_id      VARCHAR(32)     NOT NULL,
+    text           MEDIUMTEXT      DEFAULT NULL,
+    dialog         MEDIUMTEXT      DEFAULT NULL,
+    summary        MEDIUMTEXT      DEFAULT NULL,
+    summary_requested TINYINT(1)   NOT NULL DEFAULT 0,
+    summary_status TINYINT         NOT NULL DEFAULT 0,   -- 0 ждёт, 1 готово, -1 ошибка
+    -- Счётчик неудач: без него звонок, на который LLM отвечает ошибкой,
+    -- будет перебираться воркером бесконечно и вытеснит остальные.
+    attempts       TINYINT         NOT NULL DEFAULT 0,
+    created_at     DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at     DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                   ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (call_id),
+    KEY idx_ct_tenant_id (tenant_id),
+    KEY idx_ct_pending (summary_status, call_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

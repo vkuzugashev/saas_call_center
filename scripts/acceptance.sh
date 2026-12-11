@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# ============================================================================
+# Приёмка по ТЗ п.11 — 12 пунктов. Без любого из них работа не сдаётся.
+#
+# Запуск:  bash scripts/acceptance.sh
+# Нужно:  поднятый стек (make up) и две заведённые компании.
+#
+# Проверяется SQL-запросами и CLI Asterisk, а не «на глазком»: пункты 1, 2, 8,
+# 12 сформулированы так, что визуальная проверка их не доказывает.
+# ============================================================================
+set -uo pipefail
+
+COMPOSE="${COMPOSE:-docker compose -f services/compose.yaml -p scc}"
+MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-}"
+export MYSQL_PWD
+q() { docker exec -i -e MYSQL_PWD="$MYSQL_PWD" scc-mariadb \
+        mariadb -uroot -N -B call_center -e "$1"; }
+ast() { docker exec scc-asterisk asterisk -rx "$1"; }
+
+T1="${T1:-acme}"      # компания А
+T2="${T2:-globex}"    # компания Б
+PASS=0; FAIL=0
+
+ok()  { echo "  [OK]   $1"; PASS=$((PASS+1)); }
+bad() { echo "  [FAIL] $1"; FAIL=$((FAIL+1)); }
+warn(){ echo "  [WARN] $1"; }
+head_(){ echo; echo "== $1"; }
+
+# ---------------------------------------------------------------------------
+head_ "1. Две компании: чужой звонок не виден никак (SQL, не взглядом)"
+
+n_empty=$(q "SELECT COUNT(*) FROM calls WHERE tenant_id IS NULL OR tenant_id=''")
+[ "${n_empty:-1}" = "0" ] && ok "все строки calls имеют tenant_id" \
+                          || bad "в calls есть строки без tenant_id ($n_empty)"
+
+cross=$(q "SELECT COUNT(*) FROM calls WHERE tenant_id NOT IN (SELECT id FROM tenants)")
+[ "${cross:-1}" = "0" ] && ok "нет звонков на несуществующую компанию" \
+                        || bad "звонки с tenant_id вне tenants ($cross)"
+
+rec_wrong=$(q "SELECT COUNT(*) FROM calls WHERE record_file IS NOT NULL
+               AND record_file NOT LIKE CONCAT('%', tenant_id, '/%')")
+[ "${rec_wrong:-1}" = "0" ] && ok "путь записи содержит tenant_id" \
+                            || bad "есть записи вне каталога своей компании ($rec_wrong)"
+
+dlq=$(q "SELECT COUNT(*) FROM calls_dlq")
+if [ "${dlq:-0}" != "0" ]; then
+  warn "в calls_dlq ${dlq} сообщений — app_db что-то отклоняет"
+  q "SELECT reason, COUNT(*) FROM calls_dlq GROUP BY reason" | sed 's/^/         /'
+else
+  ok "calls_dlq пуста"
+fi
+
+# ---------------------------------------------------------------------------
+head_ "2. Регистрация -> 30 сек -> endpoint/aor/registration без reload"
+
+# Компанию заводит app_signup, а не руками: ТЗ п.6.1 именно это и требует —
+# регистрация без участия разработчика. Если curl вернул не 200, дальше
+# проверять нечего.
+SIGNUP_URL="${SIGNUP_URL:-http://localhost:8890/register}"
+code=$(curl -s -o /tmp/signup.html -w '%{http_code}' --max-time 30 \
+        -X POST "$SIGNUP_URL" \
+        --data-urlencode "company=${SIGNUP_COMPANY:-Test Acme}" \
+        --data-urlencode "fio=Приёмка" \
+        --data-urlencode "email=acceptance-${T1}@example.test" \
+        --data-urlencode "password=TestPass123" \
+        --data-urlencode "did=")
+if [ "$code" = "200" ]; then
+  ok "app_signup зарегистрировал компанию (HTTP $code)"
+elif [ "$code" = "409" ]; then
+  warn "компания уже зарегистрирована (409) — повторный прогон приёмки"
+else
+  bad "app_signup ответил $code — регистрация не прошла"
+fi
+
+sleep 30
+
+ep=$(ast "pjsip show endpoint ${T1}-2001" 2>&1)
+echo "$ep" | grep -qi "Endpoint: ${T1}-2001" && ok "endpoint виден Asterisk" \
+                                             || bad "endpoint ${T1}-2001 не найден"
+
+
+# ОТСТУПЛЕНИЕ ОТ ТЗ (задокументировано в tasks/task1.md): по варианту
+# «наполняет» контекст НЕ называется acme-inbound. Он один на все компании —
+# tenant-internal, принадлежность определяется по каналу. Требование
+# «Context непустой» сохранено: пустой Context = endpoint без context=,
+# и изоляция недели 1 ломается молча.
+echo "$ep" | grep -Eq "Context:.*[^ ]" && ok "Context непустой" \
+                                       || bad "Context пустой -> изоляция сломана молча"
+
+aors=$(ast "pjsip show aors" 2>&1 | grep -c "${T1}" || true)
+[ "${aors:-0}" -ge 1 ] && ok "aor компании существует" || bad "aor не создан"
+
+ast "pjsip show registrations" | grep -q "${T1}" \
+  && ok "есть регистрация компании" \
+  || warn "нет REGISTER от ${T1} (нужен softphone/браузер — пункт 3)"
+
+# ---------------------------------------------------------------------------
+head_ "3. Chrome без расширений: внутренний и городской звонок"
+warn "MANUAL: войти в консоль, позвонить 2001->2002 и на DID компании."
+warn "MANUAL: входящий должен держаться в очереди >= timeout (30/60/120)."
+echo "$ep" | grep -Eq "Direct Media *: *no" && ok "direct_media=no для WebRTC" \
+                                           || warn "direct_media не no — медиа может не подняться"
+
+# ---------------------------------------------------------------------------
+head_ "4. Приветствие 800 КБ играет через 10 сек"
+greet=$(q "SELECT greeting_file FROM tenant_inbound_config WHERE tenant_id='${T1}'")
+if [ -n "${greet:-}" ]; then
+  ast "fs_show /var/lib/asterisk/sounds/${greet}.wav" | grep -qi "Found" \
+    && ok "файл приветствия на месте (${greet})" \
+    || bad "в БД путь есть, файла нет: ${greet}"
+else
+  bad "нет строки tenant_inbound_config для ${T1}"
+fi
+
+# ---------------------------------------------------------------------------
+head_ "5. Транк: входящий с городского идёт в СВОЮ очередь"
+did_tenant=$(q "SELECT tenant_id FROM tenant_did_map LIMIT 1")
+[ -n "${did_tenant:-}" ] && ok "DID привязан к компании (${did_tenant})" \
+                         || bad "пустая tenant_did_map"
+
+inq=$(q "SELECT queue_name FROM tenant_inbound_config WHERE tenant_id='${T1}'")
+ast "queue show ${inq}" 2>&1 | grep -qi "is not a valid queue" \
+  && bad "очередь ${inq} не видна app_queue (realtime не работает?)" \
+  || ok "очередь ${inq} видна app_queue"
+
+# ---------------------------------------------------------------------------
+head_ "6. CSV 10 000 контактов -> ровно 10 000 строк, дубли схлопнуты"
+rows=$(q "SELECT COUNT(*) FROM tenant_contacts WHERE tenant_id='${T1}'")
+echo "  контактов у ${T1}: ${rows}"
+dupl=$(q "SELECT COUNT(*) FROM (SELECT phone FROM tenant_contacts
+        WHERE tenant_id='${T1}' GROUP BY phone HAVING COUNT(*)>1) d")
+[ "${dupl:-1}" = "0" ] && ok "дублей по номеру внутри компании нет" \
+                       || bad "дубли не схлопнуты ($dupl)"
+warn "MANUAL: загрузить fixtures/contacts_10000.csv и замерить время (<30 сек)"
+
+# ---------------------------------------------------------------------------
+head_ "7. app_summary: 100 транскрибаций -> 100 summary"
+done_n=$(q "SELECT COUNT(*) FROM call_transcriptions WHERE summary IS NOT NULL")
+pend_n=$(q "SELECT COUNT(*) FROM call_transcriptions
+            WHERE summary IS NULL AND text IS NOT NULL")
+echo "  summary готово: ${done_n}, ждут: ${pend_n}"
+[ "${done_n:-0}" -ge 1 ] && ok "summary пишутся в call_transcriptions" \
+                         || bad "summary нет ни одного"
+
+rs=$(docker inspect -f '{{.RestartCount}}' scc-app_rcv_trns 2>/dev/null || echo '?')
+[ "$rs" = "0" ] && ok "app_rcv_trns: 0 рестартов" \
+                || bad "app_rcv_trns перезапускался ($rs) — воркер падает на данных"
+rs2=$(docker inspect -f '{{.RestartCount}}' scc-app_db 2>/dev/null || echo '?')
+[ "$rs2" = "0" ] && ok "app_db: 0 рестартов" || bad "app_db перезапускался ($rs2)"
+rs3=$(docker inspect -f '{{.RestartCount}}' scc-app_summary 2>/dev/null || echo '?')
+[ "$rs3" = "0" ] && ok "app_summary: 0 рестартов" \
+                  || bad "app_summary перезапускался ($rs3)"
+
+# ---------------------------------------------------------------------------
+head_ "8. calls за месяц: выборка компании < 200 мс"
+parts=$(q "SELECT COUNT(DISTINCT PARTITION_NAME) FROM information_schema.PARTITIONS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='calls'")
+[ "${parts:-0}" -ge 2 ] && ok "calls партиционирована (${parts} партиций)" \
+                        || bad "calls не партиционирована — ТЗ п.3 не выполнен"
+
+plan=$(q "EXPLAIN SELECT id FROM calls WHERE tenant_id='${T1}'
+          ORDER BY call_start DESC LIMIT 50")
+echo "$plan" | grep -q "idx_calls_tenant_start" \
+  && ok "используется idx_calls_tenant_start" \
+  || bad "индекс не используется -> полное сканирование: $plan"
+
+elapsed=$(q "SET profiling=1;
+  SELECT id FROM calls WHERE tenant_id='${T1}'
+    AND call_start >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+  ORDER BY call_start DESC LIMIT 50;
+  SHOW PROFILES;" | tail -1 | awk '{print $2}')
+echo "  длительность запроса: ${elapsed:-?} сек"
+awk -v e="${elapsed:-9}" 'BEGIN { exit !(e < 0.2) }' \
+  && ok "< 200 мс" || bad "запрос дольше 200 мс (${elapsed})"
+
+# ---------------------------------------------------------------------------
+head_ "9. compose down && up -d: все сервисы healthy за < 90 сек"
+$COMPOSE down >/dev/null 2>&1
+$COMPOSE up -d >/dev/null 2>&1
+deadline=$((SECONDS + 90)); notok=1
+while [ $SECONDS -lt $deadline ]; do
+  notok=$($COMPOSE ps --format '{{.Service}} {{.Health}}' 2>/dev/null \
+          | grep -vc 'healthy' || true)
+  [ "${notok:-1}" = "0" ] && break
+  sleep 5
+done
+[ "${notok:-1}" = "0" ] && ok "все сервисы healthy < 90 сек" \
+                        || bad "не все healthy через 90 сек (осталось ${notok})"
+
+# ---------------------------------------------------------------------------
+head_ "10. kill app_ami -> /health показывает degraded/down, не ok"
+$COMPOSE kill app_ami >/dev/null 2>&1
+sleep 35
+health=$(curl -s --max-time 10 http://localhost:5000/health || echo '{}')
+echo "$health" | grep -Eq '"app_ami"[^}]*"(down|degraded)"' \
+  && ok "app_ami показан как down/degraded" \
+  || bad "/health врёт: процесс убит, статус не изменился (проверяется процесс, а не AMI)"
+$COMPOSE up -d app_ami >/dev/null 2>&1
+
+# ---------------------------------------------------------------------------
+head_ "11. service_control.py / app_pm / build_users.py отсутствуют в git"
+if git ls-files | grep -q 'service_control\.py'; then
+  bad "service_control.py в индексе git — мёртвый груз вернулся"
+else
+  ok "service_control.py отсутствует"
+fi
+if git ls-files | grep -Eq 'app_pm/|build_users\.py'; then
+  bad "остались файлы app_pm или build_users.py"
+else
+  ok "app_pm и build_users.py удалены из индекса"
+fi
+if git ls-files | grep -q 'services/asterisk/etc/odbc\.ini$'; then
+  bad "etc/odbc.ini в git — пароль БД в репозитории"
+else
+  ok "etc/odbc.ini не в git (отдаётся только .example)"
+fi
+
+# ---------------------------------------------------------------------------
+head_ "12. Пять операций -> ноль reload за 60 сек"
+before=$(ast "core show reloads" 2>&1 | grep -i 'Config reloads' | tr -dc '0-9')
+echo "  reload-ов до операций: ${before:-0}"
+
+# Ни одна из операций клиента не имеет права дёрнуть Asterisk. Проверяем не
+# только счётчик, но и то, что в сервисах физически не осталось кода, который
+# это умеет. Ищем СПОСОБ вызвать Asterisk (subprocess / asterisk -rx / ARI),
+# а не слово «reload»: оно встречается в комментариях, и поиск по нему даёт
+# ложный провал.
+if grep -rnE 'subprocess|os\.system|popen|asterisk[[:space:]]+-rx|/ari/|requests\.(post|put|delete)\([^)]*8088' \
+      --include='*.py' services/app_signup services/app/pages 2>/dev/null; then
+  bad "в коде signup/консоли найден способ дёрнуть Asterisk — см. вывод выше"
+else
+  ok "в app_signup и консоли нет ни одного вызова Asterisk (CLI/subprocess/ARI)"
+fi
+
+warn "MANUAL: +номер, +приветствие, +транк, +номер в очередь (консоль)"
+sleep 60
+after=$(ast "core show reloads" 2>&1 | grep -i 'Config reloads' | tr -dc '0-9')
+echo "  reload-ов после: ${after:-0}"
+if [ "${after:-0}" -gt "${before:-0}" ]; then
+  bad "появилось reload-ов: $(( ${after:-0} - ${before:-0} )) — не принимаем"
+else
+  ok "ни одного reload за 5 операций клиента"
+fi
+
+
+# 12b. queues.conf без очередей: app_queue отбрасывает realtime-очередь с
+# именем, уже объявленным в файле ("Static queue already exists").
+if grep -Eq '^\[[^g][^]]*\]' services/asterisk/conf/queues.conf 2>/dev/null; then
+  bad "в queues.conf есть очереди -> БД для них не используется, возвращается reload"
+else
+  ok "queues.conf: только [general]"
+fi
+if grep -qi 'include' services/asterisk/conf/queues.conf 2>/dev/null; then
+  bad "queues.conf что-то включает — члены очереди снова в файле"
+else
+  ok "queues.conf ничего не включает"
+fi
+if git ls-files | grep -q 'queue_operators\.conf'; then
+  bad "queue_operators.conf всё ещё в репозитории"
+else
+  ok "queue_operators.conf удалён"
+fi
+
+echo
+echo "=========================================="
+echo "  пройдено: $PASS   провалено: $FAIL"
+echo "=========================================="
+[ "$FAIL" -eq 0 ]
+

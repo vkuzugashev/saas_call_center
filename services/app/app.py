@@ -1,8 +1,16 @@
 import os
 from dotenv import load_dotenv
 import logging
+import base64
+import hashlib
+import hmac
+import json
+import threading
+import time
+
+import redis
 from flask import (
-    Flask, request, render_template, redirect, url_for, flash
+    Flask, request, render_template, redirect, url_for, flash, jsonify
 )
 from flask_login import (
     LoginManager, current_user, login_user, logout_user, login_required
@@ -16,11 +24,16 @@ from pages.extens import extens_bp
 from pages.call_log import call_log_bp
 from pages.contacts import contacts_bp
 from pages.report import report_bp
+from pages.health import health_bp
+from pages.inbound import inbound_bp
+from pages.trunks import trunks_bp
+from pages.webphone import webphone_bp
 
 from sqlalchemy.orm import Session
 
 # Импортируем модели из models.py
 from models.model import User, get_db, init_db
+
 
 load_dotenv()
 
@@ -40,7 +53,21 @@ app = Flask(__name__)
 app.config['SECRET_KEY'] = os.getenv('APP_SECRET_KEY')
 # Настройки пользователя администратора
 app.config['MANAGER_USER'] = os.getenv('APP_MANAGER_USER')
-app.config['MANAGEMENT_CONSOLE_URL'] = os.getenv('APP_MANAGEMENT_CONSOLE_URL')
+
+
+# Общий секрет с app_new_call. WebSocket всплывающей карточки не имеет
+# собственной аутентификации: без подписанного токена любой подключившийся
+# получал карточки всех компаний сразу (ТЗ п.3).
+WS_AUTH_SECRET = os.getenv('WS_AUTH_SECRET', '')
+WS_TOKEN_TTL = int(os.getenv('WS_TOKEN_TTL', '43200'))
+APP_NEW_CALL_WS_URL = os.getenv('APP_NEW_CALL_WS_URL', '')
+
+REDIS_HOST = os.getenv('REDIS_HOST', 'redis')
+REDIS_PORT = int(os.getenv('REDIS_PORT', '6379'))
+HEALTH_KEY = 'scc:health:app_client'
+HEALTH_TTL = 30
+HEALTH_INTERVAL = 10
+
 
 # Инициализируем LoginManager
 login_manager = LoginManager(app)
@@ -58,6 +85,30 @@ def get_modules_settings():
     modules['MOD_NEW_CALL'] = os.environ.get('MOD_NEW_CALL', 'False').lower() in ('true', '1', 't', 'y', 'yes')
     print(modules)
     return modules
+
+def current_tenant_id():
+    """Чей tenant у текущего пользователя. None = платформенный администратор.
+
+    Всё, что читает calls / tenant_contacts / записи, обязано прогонять
+    выборку через этот tenant_id. NULL у администратора означает «без
+    фильтра» намеренно и явно, а не как значение по умолчанию для звонка.
+    """
+    if not current_user.is_authenticated:
+        return None
+    return getattr(current_user, 'tenant_id', None) or None
+
+
+def is_platform_admin():
+    return current_tenant_id() is None
+
+
+def sign_ws_token(tenant_id):
+    expires = int(time.time()) + WS_TOKEN_TTL
+    sig = hmac.new(WS_AUTH_SECRET.encode(), f'{tenant_id}.{expires}'.encode(),
+                   hashlib.sha256).hexdigest()[:32]
+    return base64.urlsafe_b64encode(
+        f'{tenant_id}.{expires}.{sig}'.encode()).decode()
+
 
 @login_manager.user_loader
 def load_user(user_id):
@@ -113,46 +164,21 @@ def logout():
     logout_user()
     return redirect(url_for('login'))
 
-@app.route('/register', methods=['GET', 'POST'])
-def register():
+@app.route('/ws_token')
+@login_required
+def ws_token():
+    """Токен для WebSocket всплывающей карточки.
+
+    tenant_id берётся из сессии, а не из запроса: иначе клиент мог бы
+    попросить карточки чужой компании, подставив другой tenant в URL.
     """
-    Обработчик для регистрации нового пользователя.
+    tenant_id = current_tenant_id()
+    if not tenant_id:
+        return jsonify({'error': 'у пользователя не задана компания'}), 403
+    return jsonify({'token': sign_ws_token(tenant_id),
+                    'tenant_id': tenant_id,
+                    'url': APP_NEW_CALL_WS_URL or None})
 
-    Returns:
-        Response: Ответ сервера.
-    """
-    if current_user.is_authenticated:
-        return redirect(url_for('index'))
-
-    if request.method == 'POST':
-        username = request.form['username']
-        password = request.form['password']
-        fio = request.form['fio']
-        phone = request.form['phone']
-
-        with get_session() as session:
-            existing_user = session.execute(
-                select(User)
-                .where(User.username == username)
-            ).scalar_one_or_none()
-
-            if existing_user:
-                flash('Имя пользователя уже занято.', 'danger')
-                return redirect(url_for('register'))
-
-            new_user = User(
-                username=username,
-                fio=fio,
-                phone=phone
-            )
-            new_user.set_password(password)
-            session.add(new_user)
-            session.commit()
-
-        flash('Аккаунт успешно создан!', 'success')
-        return redirect(url_for('login'))
-
-    return render_template('register.html')
 
 # Регистрируем маршруты из других модулей
 app.register_blueprint(settings_bp)
@@ -162,9 +188,45 @@ app.register_blueprint(categories_bp)
 app.register_blueprint(call_log_bp)
 app.register_blueprint(contacts_bp)
 app.register_blueprint(report_bp)
+app.register_blueprint(health_bp)
+app.register_blueprint(inbound_bp)
+app.register_blueprint(trunks_bp)
+app.register_blueprint(webphone_bp)
+
+
+def _heartbeat_loop():
+    """app_client тоже пишет своё состояние (ТЗ п.4).
+
+    'degraded' = процесс жив, но Redis недоступен: значит /health физически
+    не сможет показать состояние остальных сервисов, и страница «Сервисы»
+    врёт про down у всех подряд.
+    """
+    while True:
+        status = 'ok'
+        try:
+            client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT,
+                                 socket_connect_timeout=2)
+            client.ping()
+        except Exception:
+            # Redis лег — /health физически не сможет показать состояние
+            # остальных сервисов, и страница «Сервисы» начнёт врать про down.
+            status = 'degraded'
+            client = None
+        if client is not None:
+            try:
+                client.set(HEALTH_KEY, json.dumps({'status': 'ok',
+                                                   'ts': time.time()}),
+                           ex=HEALTH_TTL)
+            except Exception:
+                pass
+        else:
+            logger.warning('Redis недоступен: heartbeat app_client не записан')
+        time.sleep(HEALTH_INTERVAL)
+
 
 
 if __name__ == '__main__':
     init_db()
     app.config['modules'] = get_modules_settings()
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
     app.run(host=LISTEN_HOST, port=5000, debug=APP_FLASK_DEBUG)

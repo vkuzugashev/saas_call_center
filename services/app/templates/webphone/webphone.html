@@ -1,0 +1,79 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container py-4">
+  <h1 class="h3 mb-1">Веб-телефон</h1>
+  <p class="text-muted">
+    Звонок прямо из браузера: ни софтфона, ни установки. Логин и пароль — те же,
+    что выдала регистрация компании, вводить их не нужно.
+  </p>
+
+  {% if not resolvable %}
+    <div class="alert alert-danger">
+      Адрес <code>{{ hostname }}</code> не разрешается в DNS. Для браузера он
+      обязан разрешаться в публичный IP (ТЗ п.6.2) — замените
+      <code>WSS_URL</code> на реальное имя.
+    </div>
+  {% elif internal %}
+    <div class="alert alert-warning">
+      <code>WSS_URL</code> указывает на внутреннее docker-имя
+      <code>{{ hostname }}</code>. Из браузера оно не резолвится: подставьте
+      публичное имя, иначе веб-телефон не подключится никогда.
+    </div>
+  {% endif %}
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <div class="row g-3 align-items-end">
+        <div class="col-md-4">
+          <label class="form-label" for="exten">Номер</label>
+          <select class="form-select" id="exten">
+            {% for e in extensions %}
+              <option value="{{ e.exten }}">{{ e.exten }}{% if e.fio %} — {{ e.fio }}{% endif %}</option>
+            {% else %}
+              <option value="">нет номеров</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="col-md-2">
+          <button class="btn btn-success w-100" id="btn_reg">Зарегистрировать</button>
+        </div>
+        <div class="col-md-2">
+          <button class="btn btn-outline-secondary w-100" id="btn_unreg">Отключить</button>
+        </div>
+        <div class="col-md-4">
+          <span id="state" class="badge text-bg-secondary">не подключён</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-header">Позвонить</div>
+    <div class="card-body">
+      <div class="row g-2">
+        <div class="col-md-6">
+          <input class="form-control" id="target" placeholder="2001 или +7495...">
+        </div>
+        <div class="col-md-2">
+          <button class="btn btn-primary w-100" id="btn_call">Вызов</button>
+        </div>
+        <div class="col-md-2">
+          <button class="btn btn-danger w-100" id="btn_hangup" disabled>Завершить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <audio id="remote" autoplay playsinline></audio>
+  <pre id="log" class="bg-body-tertiary p-2 small" style="min-height:8rem"></pre>
+</div>
+
+{#
+  JsSIP берётся из CDN. Для продакшена скрипт обязан лежать в local static:
+  внешний JS на странице, которая держит SIP-пароли, — это чужая точка отказа
+  и канал подмены. Заменить src на url_for('static', filename='jssip.min.js').
+#}
+<script src="https://cdn.jsdelivr.net/npm/jssip@3.10.1/dist/jssip.min.js"></script>
+<script src="{{ url_for('static', filename='webphone.js') }}"></script>
+{% endblock %}

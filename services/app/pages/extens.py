@@ -1,348 +1,385 @@
+"""Экран «Номера» (ТЗ п.6.3, экран 1).
+
+Раньше страница писала department/fio прямо в ps_endpoints. Это не работало по
+двум причинам:
+
+  * таких колонок в схеме Asterisk нет (см. initdb/01), то есть INSERT падал
+    с «Unknown column», а до миграции — создавал колонки, которых Asterisk не
+    понимает;
+  * ps_endpoints — таблица Asterisk, человекочитаемые поля живут в
+    tenant_extensions.
+
+Здесь: пишем tenant_extensions, и только потом зеркалим ps_aors / ps_auths /
+ps_endpoints по шаблону tenant-base. Ни одного `pjsip reload`: realtime
+читается при первом обращении к объекту.
+"""
+
 import csv
-from datetime import datetime
-from io import StringIO
 import logging
 import os
 import tempfile
-from flask import Blueprint, current_app, flash, make_response, redirect, render_template, request, url_for
+from io import StringIO
+
+from flask import (Blueprint, current_app, flash, make_response, redirect,
+                   render_template, request, url_for)
 from flask_login import current_user, login_required
 from sqlalchemy import func
-from models.model import PJSIPAor, PJSIPAuth, PJSIPEndpoint, get_db, User
 
-extens_bp = Blueprint('extens_bp', __name__, template_folder='../templates/extens')
+from models.model import (get_db, PJSIPAor, PJSIPAuth, PJSIPEndpoint,
+                          Tenant, TenantExtension)
+from pages.auth import tenant_filter
+from pages.auth import admin_required, tenant_filter
+from pages.notify import maps_changed
 
 logger = logging.getLogger("extens")
+extens_bp = Blueprint('extens_bp', __name__,
+                      template_folder='../templates/extens')
+
+# Шаблон tenant-base (ТЗ п.6.1): поля endpoint-а клиент не видит вовсе.
+ENDPOINT_TEMPLATE = {
+    'transport': 'transport-wss',
+    'context': 'tenant-internal',
+    'disallow': 'all',
+    'allow': 'opus,alaw,ulaw',
+    'direct_media': 'no',
+    'rewrite_contact': 'yes',
+    'rtp_symmetric': 'yes',
+    'media_address': os.getenv('ASTERISK_HOST', 'asterisk'),
+    'dtls_auto_generate_cert': 'yes',
+    'webrtc': 'yes',
+    'language': 'ru',
+}
+AOR_TEMPLATE = {'max_contacts': 1, 'remove_existing': 'yes',
+                'qualify_frequency': 60}
+
 
 def get_session():
     return next(get_db())
 
+
+def tenant_id():
+    return getattr(current_user, 'tenant_id', None)
+
+
+def scoped(query):
+    return tenant_filter(query, TenantExtension.tenant_id)
+
+
+def _limits(session, tid):
+    """Валидатор ДО INSERT (ТЗ п.5.4), а не сообщение от Asterisk после.
+
+    Возвращает (занято, лимит). При превышении вызывающий обязан показать 403
+    в консоли, а не отдать запись в БД.
+    """
+    count = session.query(func.count()).select_from(TenantExtension)
+    if tid:
+        count = count.filter(TenantExtension.tenant_id == tid)
+    used = count.scalar() or 0
+
+    max_ext = 5
+    if tid:
+        tenant = session.query(Tenant).filter(Tenant.id == tid).first()
+        max_ext = tenant.max_extensions if tenant else 0
+    return used, max_ext
+
+
+
+def _mirror_asterisk(session, endpoint_id, username, password, tenant, webrtc):
+    """INSERT в ps_aors / ps_auths / ps_endpoints. Без reload."""
+    aor = session.get(PJSIPAor, endpoint_id) or PJSIPAor(id=endpoint_id)
+    for k, v in AOR_TEMPLATE.items():
+        setattr(aor, k, v)
+    session.add(aor)
+
+    auth = session.get(PJSIPAuth, endpoint_id) or PJSIPAuth(id=endpoint_id)
+    auth.username = username
+    auth.auth_type = 'userpass'
+    auth.password = password
+    session.add(auth)
+
+    ep = session.get(PJSIPEndpoint, endpoint_id) or PJSIPEndpoint(id=endpoint_id)
+    for k, v in ENDPOINT_TEMPLATE.items():
+        setattr(ep, k, v)
+    ep.aors = endpoint_id
+    ep.auth = endpoint_id
+    ep.tenantid = tenant
+    if not webrtc:
+        # Softphone по UDP/TURN: WebRTC-настройки ломают медиа.
+        ep.webrtc = 'no'
+        ep.transport = 'transport-udp-nat'
+    session.add(ep)
+
+
+def _drop_asterisk(session, endpoint_id):
+    session.query(PJSIPEndpoint).filter(PJSIPEndpoint.id == endpoint_id).delete()
+    session.query(PJSIPAuth).filter(PJSIPAuth.id == endpoint_id).delete()
+    session.query(PJSIPAor).filter(PJSIPAor.id == endpoint_id).delete()
+
+
 @extens_bp.route('/extens')
 @login_required
+@admin_required
 def show_extens():
-    """
-    Обработчик для отображения списка абонентов.
-
-    Returns:
-        Response: Ответ сервера.
-    """
     with get_session() as session:
-        departments = session.query(PJSIPEndpoint.department).distinct().all()
+        query = scoped(session.query(TenantExtension)).filter(
+            TenantExtension.is_trunk == 0)
 
         selected_department = request.args.get('department')
-
         if selected_department:
-            extens = session.query(PJSIPEndpoint, PJSIPAuth.username).join(PJSIPAuth).filter(PJSIPEndpoint.department == selected_department).all()
-        else:
-            extens = session.query(PJSIPEndpoint, PJSIPAuth.username).join(PJSIPAuth).all()
+            query = query.filter(TenantExtension.department == selected_department)
+
+        extens = query.order_by(TenantExtension.exten).all()
+        departments = scoped(session.query(TenantExtension.department)
+                             .distinct()).all()
 
         return render_template('extens.html',
-                                extens=extens,
-                                departments=departments,
-                                selected_department=selected_department,
-                                modules = current_app.config['modules'])
+                               extens=extens,
+                               departments=departments,
+                               selected_department=selected_department,
+                               modules=current_app.config['modules'])
 
 
 @extens_bp.route('/extens/new', methods=['GET', 'POST'])
 @login_required
+@admin_required
 def create_exten():
-    """Создать новый SIP endpoint."""
+    """«Добавить» -> INSERT в tenant_extensions + зеркало в ps_* (ТЗ п.6.3).
+
+    Ни одного поля конфига на экране: только номер, ФИО, отдел, логин, пароль.
+    """
+    tid = tenant_id()
     with get_session() as session:
-        # Получаем список отделов для подсказок
-        departments = session.query(PJSIPEndpoint.department).distinct().all()
+        departments = scoped(session.query(TenantExtension.department)
+                             .distinct()).all()
 
         if request.method == 'POST':
-            ep_id = request.form['id'].strip()
-            department = request.form['department'].strip()
-            fio = request.form['fio'].strip()
-            password = request.form['password']
-            username = request.form['username']
+            exten = request.form['exten'].strip()
+            department = request.form.get('department', '').strip()
+            fio = request.form.get('fio', '').strip()
+            username = request.form.get('username', '').strip()
+            password = request.form.get('password', '').strip()
 
-            # Проверка на пустые поля
-            if not all([ep_id, department, fio, username, password]):
-                flash('Все поля обязательны.', 'danger')
-                return render_template('extens/exten_create.html', departments=departments, modules=current_app.config['modules'])
+            if not exten.isdigit() or not (3 <= len(exten) <= 5):
+                flash('Номер — от 3 до 5 цифр.', 'danger')
+                return render_template('exten_create.html',
+                                       departments=departments,
+                                       modules=current_app.config['modules'])
+            if not all([username, password]):
+                flash('Логин и пароль обязательны.', 'danger')
+                return render_template('exten_create.html',
+                                       departments=departments,
+                                       modules=current_app.config['modules'])
 
-            # Проверка на дубликат
-            exists = session.get(PJSIPEndpoint, ep_id)
+            used, limit = _limits(session, tid)
+            if used >= limit:
+                flash(f'Превышен лимит номеров на тарифе ({limit}).', 'danger')
+                return render_template('exten_create.html',
+                                       departments=departments,
+                                       modules=current_app.config['modules']), 403
+
+            endpoint_id = f'{tid}-{exten}' if tid else exten
+            exists = scoped(session.query(TenantExtension)).filter(
+                TenantExtension.exten == exten).first()
             if exists:
-                flash(f'Абонент с ID={ep_id} уже существует.', 'danger')
+                flash(f'Номер {exten} уже занят.', 'danger')
                 return redirect(url_for('extens_bp.show_extens'))
-
-            # Создаём AOR и Auth
-            aor = PJSIPAor(id=ep_id)
-
-            auth_obj = PJSIPAuth(
-                id=ep_id,
-                username=username,
-                auth_type='md5'
-            )
-            
-            # Генерируем md5_cred: username:realm:password
-            if password:
-                auth_obj.set_password(password)
-
-            # Основной endpoint
-            endpoint = PJSIPEndpoint(
-                id=ep_id,
-                department=department,
-                fio=fio,
-                aors=ep_id,
-                auth=ep_id
-            )
 
             try:
-                session.add_all([aor, auth_obj, endpoint])
+                row = TenantExtension(
+                    tenant_id=tid, exten=exten, endpoint_id=endpoint_id,
+                    username=username, password=password, callerid=exten,
+                    fio=fio, department=department,
+                )
+                session.add(row)
+                session.flush()
+                _mirror_asterisk(session, endpoint_id, username, password,
+                                 tid, webrtc=True)
                 session.commit()
-                flash(f'Абонент {ep_id} успешно создан!', 'success')
+                maps_changed("extens")
+                flash(f'Номер {exten} создан. Reload не требуется.', 'success')
                 return redirect(url_for('extens_bp.show_extens'))
-            except Exception as e:
+            except Exception as exc:
                 session.rollback()
-                flash(f'Ошибка при создании: {e}', 'danger')
+                logger.error(f'Не удалось создать номер {exten}: {exc}')
+                flash(f'Ошибка при создании: {exc}', 'danger')
 
-        # Передаём departments в шаблон
-        return render_template(
-            'extens/exten_create.html',
-            departments=departments,
-            modules=current_app.config['modules']
-        )
+        return render_template('exten_create.html',
+                               departments=departments,
+                               modules=current_app.config['modules'])
 
 
-@extens_bp.route('/extens/edit/<id>', methods=['GET', 'POST'])
+@extens_bp.route('/extens/edit/<exten>', methods=['GET', 'POST'])
 @login_required
-def edit_exten(id):
-    """Редактировать SIP endpoint."""
+@admin_required
+def edit_exten(exten):
+    tid = tenant_id()
     with get_session() as session:
-        ep = session.get(PJSIPEndpoint, id)
-        if not ep:
+        row = scoped(session.query(TenantExtension)).filter(
+            TenantExtension.exten == exten).first()
+        if not row:
             flash('Абонент не найден.', 'danger')
             return redirect(url_for('extens_bp.show_extens'))
 
-        # Получаем список отделов для выпадающего списка
-        departments = session.query(PJSIPEndpoint.department).distinct().all()
-        
-        # Получаем username из Auth
-        auth = session.get(PJSIPAuth, ep.auth)
-        username = auth.username if auth else ''
+        departments = scoped(session.query(TenantExtension.department)
+                             .distinct()).all()
 
         if request.method == 'POST':
-            ep.department = request.form['department']
-            ep.fio = request.form['fio']
-            ep.aors = id
-            ep.auth = id
-
-            # Обновим AOR
-            aor = session.get(PJSIPAor, ep.aors) or PJSIPAor(id=ep.aors)
-
-            # Обновим Auth
-            auth = session.get(PJSIPAuth, ep.auth) or PJSIPAuth(id=ep.auth)
-            auth.username = request.form['username'].strip()
-
-            password = request.form['password'].strip()
+            row.fio = request.form.get('fio', '').strip()
+            row.department = request.form.get('department', '').strip()
+            username = request.form.get('username', '').strip()
+            password = request.form.get('password', '').strip()
+            if username:
+                row.username = username
             if password:
-                auth.set_password(password)
+                row.password = password
 
             try:
-                session.add_all([ep, aor, auth])
+                _mirror_asterisk(session, row.endpoint_id, row.username,
+                                 row.password, tid,
+                                 webrtc=bool(row.webrtc_enabled))
                 session.commit()
-                flash(f'Абонент {id} обновлён.', 'success')
+                maps_changed("extens")
+                flash(f'Номер {exten} обновлён.', 'success')
                 return redirect(url_for('extens_bp.show_extens'))
-            except Exception as e:
+            except Exception as exc:
                 session.rollback()
-                flash(f'Ошибка: {e}', 'danger')
+                logger.error(f'Не удалось обновить {exten}: {exc}')
+                flash(f'Ошибка: {exc}', 'danger')
 
-        # Передаём departments в шаблон
-        return render_template(
-            'extens/exten_edit.html',
-            ep=ep,
-            departments=departments,
-            username=username,
-            modules=current_app.config['modules']
-        )
+        return render_template('exten_edit.html', ep=row,
+                               departments=departments,
+                               username=row.username,
+                               modules=current_app.config['modules'])
 
 
-@extens_bp.route('/extens/delete/<id>', methods=['GET', 'POST'])
+@extens_bp.route('/extens/delete/<exten>', methods=['GET', 'POST'])
 @login_required
-def delete_exten(id):
-    """Удалить SIP endpoint и связанные AOR/Auth."""
+@admin_required
+def delete_exten(exten):
     with get_session() as session:
-        ep = session.get(PJSIPEndpoint, id)
-        if not ep:
+        row = scoped(session.query(TenantExtension)).filter(
+            TenantExtension.exten == exten).first()
+        if not row:
             flash('Абонент не найден.', 'danger')
             return redirect(url_for('extens_bp.show_extens'))
-        
-        if request.method == 'POST':
-            try:
-                # Удаляем связанные записи
-                session.query(PJSIPAor).filter(PJSIPAor.id == ep.aors).delete()
-                session.query(PJSIPAuth).filter(PJSIPAuth.id == ep.auth).delete()
-                session.delete(ep)
-                session.commit()
-                flash(f'Абонент {id} удалён.', 'success')
-            except Exception as e:
-                session.rollback()
-                flash(f'Ошибка при удалении: {e}', 'danger')
 
+        if request.method == 'POST':
+            endpoint_id = row.endpoint_id
+            try:
+                session.delete(row)
+                _drop_asterisk(session, endpoint_id)
+                session.commit()
+                maps_changed("extens")
+                flash(f'Номер {exten} удалён.', 'success')
+            except Exception as exc:
+                session.rollback()
+                logger.error(f'Не удалось удалить {exten}: {exc}')
+                flash(f'Ошибка при удалении: {exc}', 'danger')
             return redirect(url_for('extens_bp.show_extens'))
-        
-        return render_template(
-            'extens/exten_delete_confirm.html',
-            exten=ep,
-            modules=current_app.config['modules']
-            )
+
+        return render_template('exten_delete_confirm.html', exten=row,
+                               modules=current_app.config['modules'])
 
 
 @extens_bp.route('/extens/export_csv')
 @login_required
+@admin_required
 def extens_export_csv():
-    """
-    Обработчик для экспорта абонентов в CSV-файл.
-
-    Returns:
-        Response: Ответ сервера.
-    """   
     with get_session() as session:
-        # Получаем всех пользователей
-        eps = session.query(PJSIPEndpoint, PJSIPAuth.username).join(PJSIPAuth).all()
-        
-        # Создаем строку для хранения CSV-данных
+        rows = scoped(session.query(TenantExtension)).all()
+
         si = StringIO()
         cw = csv.writer(si)
-        
-        # Заголовки столбцов
         cw.writerow(['Номер', 'Отдел', 'Логин', 'ФИО', 'Очередь', 'Пароль'])
-        
-        # Заполняем строки данными
-        for ep, username in eps:
-            cw.writerow([ep.id, ep.department, username, ep.fio, None, None])
-        
-        # Преобразуем содержимое StringIO в байты
+        for ep in rows:
+            cw.writerow([ep.exten, ep.department, ep.username, ep.fio,
+                         None, None])
+
         output = make_response(si.getvalue())
-        
-        # Устанавливаем заголовок Content-Disposition для скачивания файла
         output.headers["Content-Disposition"] = "attachment; filename=extens.csv"
         output.headers["Content-type"] = "text/csv"
-        
         return output
+
 
 @extens_bp.route('/extens/upload_csv', methods=['GET', 'POST'])
 @login_required
+@admin_required
 def extens_upload_csv():
-    """
-    Обработчик для загрузки абонентов из CSV-файла.
+    if request.method != 'POST':
+        return render_template('extens_upload_file.html',
+                               modules=current_app.config['modules'])
 
-    Returns:
-        Response: Ответ сервера.
-    """
-    if request.method == 'POST':
-        # Проверяем, есть ли файл в запросе
-        if 'file' not in request.files:
-            flash('Нет файла для загрузки', 'warning')
-            return redirect(request.url)
-        
-        file = request.files['file']
+    if 'file' not in request.files:
+        flash('Нет файла для загрузки', 'warning')
+        return redirect(request.url)
 
-        # Если пользователь не выбрал файл
-        if file.filename == '':
-            flash('Не выбран файл', 'warning')
-            return redirect(request.url)      
+    file = request.files['file']
+    if file.filename == '' or not file.filename.lower().endswith('.csv'):
+        flash('Поддерживаются только CSV-файлы', 'warning')
+        return redirect(request.url)
 
-        # Проверяем расширение файла
-        if not file.filename.lower().endswith('.csv'):
-            logger.warning(f'Загружен файл абонентов с неправильным расширением: {file.filename}')
-            flash('Поддерживаются только CSV-файлы','warning')
-            return redirect(request.url)
+    tid = tenant_id()
+    if not tid:
+        flash('Загрузка номеров доступна пользователю компании.', 'warning')
+        return redirect(url_for('extens_bp.show_extens'))
 
-        # Получаем путь к временному файлу
-        filepath = os.path.join(tempfile.gettempdir(), file.filename)
-        file.save(filepath)
+    filepath = os.path.join(tempfile.gettempdir(), file.filename)
+    file.save(filepath)
+    logger.info(f'загружен файл абонентов: {filepath}')
 
-        logger.info(f'загружен файл абонентов: {filepath}')
+    try:
+        with get_session() as session:
+            used, limit = _limits(session, tid)
+            with open(filepath, mode='r', encoding='utf-8') as csvfile:
+                reader = csv.reader(csvfile)
+                next(reader)
+                for row in reader:
+                    try:
+                        exten, department, username, fio, _, password = row
+                    except ValueError:
+                        continue
 
-        # Чтение данных из загруженного CSV-файла
-        try:
-            with get_session() as session:
-                with open(filepath, mode='r', encoding='utf-8') as csvfile:
-                    # Чтение данных из загруженного CSV-файла
-                    reader = csv.reader(csvfile)
-                    next(reader)  # Пропускаем первую строку (заголовки)
-    
-                    for row in reader:
-                        # Парсим данные из каждой строки
-                        try:
-                            phone, department, username, fio, _, password = row
-                        except ValueError:
-                            continue  # Пропускаем строки с неверной структурой
+                    exten = exten.strip()
+                    password = password.strip()
+                    if not exten.isdigit() or not password:
+                        logger.warning(f'Пропущена строка без номера/пароля: {row}')
+                        continue
 
-                        if phone:
-                            phone = phone.strip()
-                            phone = int(phone)
+                    if used >= limit:
+                        flash(f'Лимит номеров на тарифе ({limit}) достигнут, '
+                              f'остальные строки пропущены.', 'warning')
+                        break
 
-                        # если задан пароль, то удяляем лишние пробелы
-                        if password:
-                            password = password.strip()
-
-                        existing_auth = session.get(PJSIPAuth, phone)
-                        if existing_auth:
-                            existing_auth.username = username
-                            # если пароль задан и не пустой, то обновляем пароль
-                            if password:
-                                existing_auth.set_password(password.strip())
-                        else:
-                            if password:
-                                new_auth = PJSIPAuth(
-                                    id=phone,
-                                    username=username)
-                                new_auth.set_password(password.strip())
-                                session.add(new_auth)
-                            else:
-                                logger.warning(f'Для нового абонента не задан пароль: {username}')
-                                flash(f'Для нового абонента не задан пароль: {username}', 'danger')
-                                return redirect(request.url)
-
-                        existing_aor = session.get(PJSIPAor, phone)
-                        if not existing_aor:
-                            new_aor = PJSIPAor(id=phone)
-                            session.add(new_aor)
-
-                        # Проверяем, существует ли пользователь с таким именем
-                        existing_exten = session.get(PJSIPEndpoint, phone)
-                        if existing_exten:
-                            # Обновляем данные существующего пользователя
-                            existing_exten.department = department
-                            existing_exten.fio = fio
-                            existing_exten.aors = phone
-                            existing_exten.auth = phone                            
-                        else:                            
-                            new_exten = PJSIPEndpoint(
-                                id=phone,
-                                department=department,
-                                fio=fio,
-                                aors=phone,
-                                auth=phone
-                            )
-                            session.add(new_exten)
-                        
-
-
-                # Сохраняем изменения в базу данных
-                session.commit()
-                
-                # Удалим все записи старше upload_time кроме admin
-                session.query(PJSIPEndpoint).filter(PJSIPEndpoint.updated_at < func.now()).delete()
-                
-                session.commit()
-
-            flash('Данные успешно загружены!', 'success')
-            return redirect(url_for('extens_bp.show_extens'))
-
-        except Exception as e:
-            flash(f'Ошибка при обработке файла: {e}', 'danger')
-            logger.error(f'Ошибка при обработке файла: {e}')
-            return redirect(request.url)
-
-        finally:
-            # Удаляем файл после обработки
+                    endpoint_id = f'{tid}-{exten}'
+                    existing = session.query(TenantExtension).filter(
+                        TenantExtension.tenant_id == tid,
+                        TenantExtension.exten == exten).first()
+                    if existing:
+                        existing.department = department
+                        existing.fio = fio
+                        existing.username = username
+                        existing.password = password
+                    else:
+                        session.add(TenantExtension(
+                            tenant_id=tid, exten=exten,
+                            endpoint_id=endpoint_id, username=username,
+                            password=password, callerid=exten,
+                            fio=fio, department=department))
+                        used += 1
+                    session.flush()
+                    _mirror_asterisk(session, endpoint_id, username, password,
+                                     tid, webrtc=True)
+            session.commit()
+            maps_changed("extens")
+        flash('Данные успешно загружены!', 'success')
+        return redirect(url_for('extens_bp.show_extens'))
+    except Exception as exc:
+        logger.error(f'Ошибка при обработке файла абонентов: {exc}')
+        flash(f'Ошибка при обработке файла: {exc}', 'danger')
+        return redirect(request.url)
+    finally:
+        if os.path.exists(filepath):
             os.remove(filepath)
 
-    else:
-        return render_template('extens_upload_file.html')
+
+

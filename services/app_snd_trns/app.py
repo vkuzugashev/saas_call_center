@@ -1,5 +1,7 @@
 import os
 import tempfile
+import threading
+import json
 from dotenv import load_dotenv
 import pymysql
 import requests
@@ -25,10 +27,13 @@ DB_URL = f"mysql+pymysql://{DB_USER}:{DB_PWD}@{DB_HOST}/{DB_NAME}"
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 # Настройки для Yandex Object Storage
+# Имя бакета было зашито в коде ("penart-record") — на чистой машине это чужой
+# бакет. Теперь только из окружения.
 YOS_ACCESS_KEY_ID = os.getenv("YOS_ACCESS_KEY_ID")
 YOS_SECRET_ACCESS_KEY = os.getenv("YOS_SECRET_ACCESS_KEY")
-YOS_BUCKET_NAME = "penart-record"
-YOS_REGION = "ru-central1"
+YOS_BUCKET_NAME = os.getenv("YOS_BUCKET_NAME")
+YOS_REGION = os.getenv("YOS_REGION", "ru-central1")
+YOS_ENDPOINT_URL = os.getenv("YOS_ENDPOINT_URL", "https://storage.yandexcloud.net")
 
 # SPEECH
 SPEECH_API_SECRET_KEY = os.getenv("SPEECH_API_SECRET_KEY")
@@ -38,32 +43,64 @@ SPEECH_MODEL = os.getenv("SPEECH_MODEL")
 # Интервал опроса базы данных (в секундах)
 POLLING_INTERVAL = int(os.getenv("POLLING_INTERVAL", "900"))  # По умолчанию 15 минут
 
-ASTERISK_RECORD_URL  = os.getenv('ASTERISK_RECORD_URL','http://localhost:8088/static/monitor')
+ASTERISK_RECORD_URL  = os.getenv('ASTERISK_RECORD_URL','http://asterisk:8088/static')
+
+# Redis — heartbeat состояния сервиса (ТЗ п.4)
+REDIS_HOST = os.getenv("REDIS_HOST", "redis")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+SERVICE_NAME = "app_snd_trns"
+HEALTH_KEY = f"scc:health:{SERVICE_NAME}"
+HEALTH_TTL = 30
+HEALTH_INTERVAL = 10
+
+# Настройки транскрибации включаются, только если задан бакет и ключи.
+TRANSCRIPTION_ENABLED = bool(YOS_BUCKET_NAME and YOS_ACCESS_KEY_ID
+                             and SPEECH_API_SECRET_KEY)
+
 
 # Настройка логирования
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger(__name__)
 
 # Подключение к базе данных
-try:
-    connection = pymysql.connect(host=DB_HOST,
-                                 user=DB_USER,
-                                 password=DB_PWD,
-                                 database=DB_NAME,
-                                 autocommit=True)
-    cursor = connection.cursor(pymysql.cursors.DictCursor)
-except pymysql.err.OperationalError as e:
-    logger.error(f"Ошибка подключения к базе данных: {e}")
-    exit(1)
+def connect_db():
+    return pymysql.connect(host=DB_HOST,
+                           user=DB_USER,
+                           password=DB_PWD,
+                           database=DB_NAME,
+                           autocommit=True,
+                           connect_timeout=10)
+
+
+connection = None
+cursor = None
+
+
+def ensure_db():
+    """MariaDB поднимается дольше, чем alpine-контейнер с Python.
+
+    Исходная версия делала exit(1) при первой неудачной попытке — при
+    `compose up` после перезагрузки хоста воркер умирал и не возвращался.
+    """
+    global connection, cursor
+    while True:
+        try:
+            connection = connect_db()
+            cursor = connection.cursor(pymysql.cursors.DictCursor)
+            return
+        except pymysql.err.MySQLError as exc:
+            logger.error(f"Ошибка подключения к базе данных: {exc}")
+            time.sleep(5)
+
 
 # Создаем временный каталог для скачиваемых файлов
 TEMP_DIR = tempfile.mkdtemp()
 
 # Функция для скачивания файла по ссылке
 def download_file(record_file, save_path):
-    url = ASTERISK_RECORD_URL +'/'+ record_file
+    url = ASTERISK_RECORD_URL.rstrip('/') + '/' + record_file.lstrip('/')
     try:
-        response = requests.get(url, stream=True)
+        response = requests.get(url, stream=True, timeout=60)
         response.raise_for_status()  # Проверка успешного ответа
         with open(save_path, 'wb') as file:
             for chunk in response.iter_content(chunk_size=8192):
@@ -79,7 +116,7 @@ def upload_file_to_yos_bucket(file_path, object_name):
     session = boto3.session.Session()
     s3 = session.resource(
         service_name="s3",
-        endpoint_url=f"https://storage.yandexcloud.net",
+        endpoint_url=YOS_ENDPOINT_URL,
         aws_access_key_id=YOS_ACCESS_KEY_ID,
         aws_secret_access_key=YOS_SECRET_ACCESS_KEY,
         config=Config(signature_version="s3v4"),
@@ -88,11 +125,12 @@ def upload_file_to_yos_bucket(file_path, object_name):
 
     bucket = s3.Bucket(YOS_BUCKET_NAME)
     bucket.upload_file(file_path, object_name)
-    uploaded_url = f"https://storage.yandexcloud.net/{YOS_BUCKET_NAME}/{object_name}"
+    uploaded_url = f"{YOS_ENDPOINT_URL}/{YOS_BUCKET_NAME}/{object_name}"
     logger.info(f"Файл успешно загружен в Yandex Object Storage: {uploaded_url}")
 
     # Возвращаем публичную ссылку на файл
     return uploaded_url
+
 
 # Функция для отправки запроса на распознавание речи
 def recognize_audio(record_file):
@@ -130,24 +168,46 @@ def recognize_audio(record_file):
 # Основная функция для периодического опроса базы данных
 def poll_and_process_records():
     while True:
-        cursor.execute("""
-            SELECT id, record_file
-            FROM calls
-            WHERE call_status='ANSWER' and record_file is not null and transcription_id IS NULL
-            LIMIT 100  # Ограничиваем количество записей для одной итерации
-        """)
-        records = cursor.fetchall()
+        ensure_db()
+        try:
+            # Транскрибация — платная функция: она включена только там, где её
+            # оплатят (ТЗ п.8). JOIN с tenants покрывает и suspended-tenant-ов:
+            # у suspended план остаётся, но строку можно пометить отдельно.
+            cursor.execute("""
+                SELECT c.id, c.record_file, c.tenant_id
+                FROM calls c
+                JOIN tenants t ON t.id = c.tenant_id
+                WHERE c.call_status = 'ANSWER'
+                  AND c.record_file IS NOT NULL
+                  AND c.transcription_id IS NULL
+                  AND t.plan <> 'free'
+                  AND t.status <> 'suspended'
+                LIMIT 100
+            """)
+            records = cursor.fetchall()
+        except pymysql.err.MySQLError as exc:
+            logger.error(f'Не удалось выбрать звонки: {exc}')
+            time.sleep(5)
+            continue
 
         for record in records:
-            call_id, record_file = record["id"], record["record_file"]
-            logger.info(f"Пытаемся распознать звонок с ID: {call_id}")
-            
-            # Скачиваем файл
+            call_id, record_file, tenant_id = (record["id"],
+                                               record["record_file"],
+                                               record["tenant_id"])
+            logger.info(f"Пытаемся распознать звонок {call_id} tenant {tenant_id}")
+
             downloaded_file_path = os.path.join(TEMP_DIR, f"{call_id}.wav")
-            if download_file(record_file, downloaded_file_path):
-                # Загружаем файл в Yandex Object Storage
-                yos_object_name = f"{call_id}.wav"
-                yos_file_uri = upload_file_to_yos_bucket(downloaded_file_path, yos_object_name)                
+            if not download_file(record_file, downloaded_file_path):
+                logger.error(f"Не удалось скачать файл для звонка с ID: {call_id}")
+                continue
+
+            try:
+                # Ключ в бакете повторяет раскладку записей на диске:
+                # <tenant_id>/<call_id>.wav — иначе пятьдесят компаний лежат
+                # в одном префиксе и раздать их по доступу нельзя.
+                yos_object_name = f"{tenant_id}/{call_id}.wav"
+                yos_file_uri = upload_file_to_yos_bucket(downloaded_file_path,
+                                                        yos_object_name)
                 transcription_id = recognize_audio(yos_file_uri)
                 if transcription_id:
                     cursor.execute("""
@@ -158,20 +218,42 @@ def poll_and_process_records():
                     logger.info(f"Успешно создано задание с transcription_id: {transcription_id}")
                 else:
                     logger.warning(f"Не создать задание с ID: {call_id}")
-                # Удаляем временный файл после обработки
+            except Exception as exc:
+                logger.error(f"Ошибка обработки звонка {call_id}: {exc}")
+            finally:
                 try:
                     os.remove(downloaded_file_path)
-                except OSError as e:
-                    logger.error(f"Ошибка при удалении временного файла: {e}")
-            else:
-                logger.error(f"Не удалось скачать файл для звонка с ID: {call_id}")
+                except OSError as exc:
+                    logger.error(f"Ошибка при удалении временного файла: {exc}")
 
         logger.info(f"Жду {POLLING_INTERVAL} секунд...")
         time.sleep(POLLING_INTERVAL)
 
+
+def heartbeat():
+    import redis as redis_lib
+    client = redis_lib.Redis(host=REDIS_HOST, port=REDIS_PORT)
+    while True:
+        # 'degraded' = процесс жив, но транскрибацию вести не на что
+        # (не задан бакет/ключи) либо БД недоступна.
+        status = 'ok' if (TRANSCRIPTION_ENABLED and connection is not None) else 'degraded'
+        try:
+            client.set(HEALTH_KEY, json.dumps({
+                'status': status,
+                'enabled': TRANSCRIPTION_ENABLED,
+                'db_connected': connection is not None,
+                'ts': time.time(),
+            }), ex=HEALTH_TTL)
+        except Exception as exc:
+            logger.error(f'Не удалось записать heartbeat: {exc}')
+        time.sleep(HEALTH_INTERVAL)
+
+
 try:
+    threading.Thread(target=heartbeat, daemon=True).start()
     poll_and_process_records()
 except KeyboardInterrupt:
     logger.info("\nПрервано пользователем.")
 finally:
-    connection.close()
+    if connection is not None:
+        connection.close()

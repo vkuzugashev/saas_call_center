@@ -1,0 +1,19 @@
+; Шаблон. Реальный etc/odbc.ini лежит в .gitignore (секрет) и создаётся
+; командой `make env` подстановкой значений из services/.env.
+;
+; Без этого файла сборка на чистой машине падала: Dockerfile делает
+;   ADD etc/odbc.ini /etc/odbc.ini
+; а файла в репозитории не было.
+[asterisk]
+Description = MariaDB database server
+Driver = MariaDB
+Database = call_center
+Server = mariadb
+Port = 3306
+User = scc
+Password = CHANGE_ME
+; Без этих двух строк MariaDB ODBC 3.x не отдаёт Asterisk корректные
+; типы/кодировку: realtime-чтение ps_endpoints ломается на юзернеймах
+; с не-ASCII, а func_odbc теряет даты.
+Option = 3
+Charset = utf8mb4

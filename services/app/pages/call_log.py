@@ -2,10 +2,11 @@ import logging
 import os
 from datetime import datetime, timedelta
 from flask import Blueprint, abort, current_app, flash, redirect, render_template, request, send_file, url_for
-from flask_login import login_required
+from flask_login import current_user, login_required
 import requests
 from sqlalchemy import and_, func
 from models.model import get_db, User, Call, Contact
+from pages.auth import tenant_filter
 from .paginate import Pagination
 
 call_log_bp = Blueprint('call_log_bp', __name__, template_folder='../templates/call_log')
@@ -15,8 +16,19 @@ logger = logging.getLogger("call_log")
 # Url для загрузки файла записи
 RECORD_URL = os.getenv('ASTERISK_RECORD_URL')
 
+
 def get_session():
     return next(get_db())
+
+
+def tenant_filter(query):
+    """Журнал одной компании (ТЗ п.3).
+
+    У пользователя без tenant_id (платформенный администратор) фильтра нет —
+    это осознанно и проверяемо, а не значение по умолчанию.
+    """
+    return tenant_filter(query, Call.tenant_id)
+
 
 @call_log_bp.route('/calls/log')
 @login_required
@@ -47,13 +59,15 @@ def show_log():
 
     with get_session() as session:
         # Определяем базовый запрос
-        stmt = session.query(Call).order_by(Call.call_start)
-        
+        stmt = tenant_filter(session.query(Call)).order_by(Call.call_start)
+
         # Применяем фильтры по дате
         stmt = stmt.filter(and_(Call.call_start >= from_date, Call.call_start < to_date))
     
         # Подсчёт общего количества записей
-        total_stmt = session.query(func.count('*')).select_from(Call).filter(*stmt.whereclause)
+        total_stmt = tenant_filter(session.query(func.count('*')).select_from(Call))
+        total_stmt = total_stmt.filter(and_(Call.call_start >= from_date,
+                                            Call.call_start < to_date))
         total = session.execute(total_stmt).scalar()
 
         # Выборка данных для страницы
@@ -67,11 +81,20 @@ def show_log():
         else:
             phones = []
 
-        # Получим список контактов
+        # Получим список контактов. Контакт тоже берётся только свой:
+        # прежняя выборка по номеру без tenant_id возвращала ФИО клиента
+        # чужой компании, если номер совпал.
+        tenant_id = getattr(current_user, 'tenant_id', None)
         if phones:
-            contacts = { item.phone: item.name for item in session.query(Contact).filter(Contact.phone.in_(phones)).all()}
-            users = { item.phone: item.fio for item in session.query(User).filter(User.phone.in_(phones)).all()}
-            contacts = { **contacts, **users }
+            contact_q = session.query(Contact).filter(Contact.phone.in_(phones))
+            user_q = session.query(User).filter(User.phone.in_(phones))
+            if tenant_id:
+                contact_q = contact_q.filter(Contact.tenant_id == tenant_id)
+                user_q = user_q.filter(
+                    (User.tenant_id == tenant_id) | (User.tenant_id.is_(None)))
+            contacts = {item.phone: item.name for item in contact_q.all()}
+            users = {item.phone: item.fio for item in user_q.all()}
+            contacts = {**contacts, **users}
         else:
             contacts = {}
 
@@ -93,29 +116,41 @@ def get_record_file(id):
     """
     Обработчик для загрузки файла записи звонка.
 
+    Запись — не общая папка. Отдаём файл, только если tenant_id сессии
+    совпал с tenant_id строки в calls (ТЗ п.3, приёмка: чужой звонок -> 404).
+
     Args:
        id (int): Идентификатор звонка.
 
     Returns:
        Response: Ответ сервера.
     """
+    tenant_id = getattr(current_user, 'tenant_id', None)
+
     with get_session() as session:
-        # Получаем звонок
-        call = session.get(Call, id)
-        if call and call.record_file:
-            file_url = RECORD_URL+'/'+call.record_file
-            logger.debug(f'Начало загрузки файла: {file_url}')
-            # Загрузка файла по ссылке
-            response = requests.get(file_url, stream=True)
-        
-            # Проверяем успешность загрузки
-            if response.status_code == 200:
-                # Передача файла клиенту
-                filename = os.path.basename(file_url)
-                logger.debug(f'Загружен файл: {filename}')
-                return send_file(response.raw, download_name=filename, as_attachment=True)
-            else:
-                return f"Не удалось загрузить файл. Код статуса: {response.status_code}", 500
-        else:
+        # session.get(Call, id) больше не работает: у calls составной PK
+        # (id, call_start) — требование партиционированной таблицы.
+        query = session.query(Call).filter(Call.id == id)
+        if tenant_id:
+            query = query.filter(Call.tenant_id == tenant_id)
+        call = query.first()
+
+        # Чужой звонок и несуществующий звонок отвечаются одинаково — 404,
+        # а не 403: иначе появляется способ перебором узнавать чужие id.
+        if not call or not call.record_file:
             abort(404)
+
+        file_url = RECORD_URL.rstrip('/') + '/' + call.record_file.lstrip('/')
+        logger.debug(f'Начало загрузки файла: {file_url}')
+        # Загрузка файла по ссылке
+        response = requests.get(file_url, stream=True, timeout=30)
+    
+        # Проверяем успешность загрузки
+        if response.status_code == 200:
+            # Передача файла клиенту
+            filename = os.path.basename(file_url)
+            logger.debug(f'Загружен файл: {filename}')
+            return send_file(response.raw, download_name=filename, as_attachment=True)
+        else:
+            return f"Не удалось загрузить файл. Код статуса: {response.status_code}", 500
 

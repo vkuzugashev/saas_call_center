@@ -1,95 +1,217 @@
-import logging, pika, sys, os, json
-from datetime import datetime, timezone
-from models.model import db, table_calls, table_users, table_contacts
+"""app_db — потребитель очереди `calls`: пишет звонок в партиционированную
+таблицу calls.
+
+Правило изоляции (ТЗ п.3): сообщение БЕЗ tenant_id отклоняется, а не пишется
+молча в 'system'. Тело отклонённого сообщения сохраняется в calls_dlq —
+иначе потерянный звонок неотличим от звонка, которого не было.
+"""
+
+import logging
+import os
+import json
+import sys
+import threading
+import time
+from datetime import datetime
+
+import pika
+import redis
 from dotenv import load_dotenv
+
+from models.model import (db, table_calls, table_calls_dlq, table_users,
+                          table_contacts)
 
 load_dotenv()
 
 LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO')
-RABBIT_HOST = os.environ.get('RABBIT_HOST')
-RABBIT_PORT = int(os.environ.get('RABBIT_PORT'))
-RABBIT_CALLS_QUEUE=os.environ.get('RABBIT_CALLS_QUEUE')
+RABBIT_HOST = os.environ.get('RABBIT_HOST', 'rabbitmq')
+RABBIT_PORT = int(os.environ.get('RABBIT_PORT', '5672'))
+RABBIT_CALLS_QUEUE = os.environ.get('RABBIT_CALLS_QUEUE', 'calls')
+
+REDIS_HOST = os.environ.get('REDIS_HOST', 'redis')
+REDIS_PORT = int(os.environ.get('REDIS_PORT', '6379'))
+
+SERVICE_NAME = 'app_db'
+HEALTH_KEY = f'scc:health:{SERVICE_NAME}'
+HEALTH_TTL = 30
+HEALTH_INTERVAL = 10
+INSERT_ATTEMPTS = 3
 
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger(__name__)
-        
-def run():
-    connection = pika.BlockingConnection(pika.ConnectionParameters(host=RABBIT_HOST, port=RABBIT_PORT))
-    channel = connection.channel()
-    channel.queue_declare(queue=RABBIT_CALLS_QUEUE)   
-    channel.basic_consume(queue=RABBIT_CALLS_QUEUE, auto_ack=False, on_message_callback=callback)
-    logger.info('Waiting for messages. To exit press CTRL+C')
-    channel.start_consuming()
 
-def callback(ch, method, properties, body):    
-    logger.info(f'Received call {body}')
-    result = store_to_db(body)
-    if result:
-        ch.basic_ack(delivery_tag = method.delivery_tag)
-    else:
-        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)    
-    # сохраним контакт если его ещё нет
-    store_contact_to_db(body)
+_counters = {'stored': 0, 'rejected': 0, 'last_ok': 0.0, 'db_down': False}
 
-# сохраняем звонок в базу данных
-def store_to_db(body):
-    with db.connect() as conn:
-        call = json.loads(body)   
-        ins = table_calls.insert().values(
-            caller = call.get('caller'),
-            callee = call.get('callee'),
-            call_start = datetime.fromisoformat(call.get('start')),
-            call_end = datetime.fromisoformat(call.get('end')) if call.get('end') is not None else None,
-            call_status  = call.get('call_status'),
-            record_file  = call.get('record_file'),
-            transcription_status  = 0
-        )
+
+def _iso(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        logger.warning(f'Не разобрал дату: {value!r}')
+        return None
+
+
+# ------------------------------------------------------------------ отклонение
+def save_to_dlq(reason, body):
+    try:
+        with db.begin() as conn:
+            conn.execute(table_calls_dlq.insert().values(
+                reason=reason[:255],
+                body=body.decode('utf-8', 'replace') if isinstance(body, bytes) else str(body),
+                created_at=datetime.now()))
+        logger.error(f'Сообщение помещено в calls_dlq ({reason})')
+    except Exception as exc:
+        # Если и DLQ недоступна — БД лежит, смысла в этом сообщении нет,
+        # оно всё равно не запишется. Логируем и отпускаем.
+        logger.error(f'Не удалось записать в calls_dlq: {exc}')
+
+
+# --------------------------------------------------------------------- звонок
+def store_to_db(call):
+    """True — записано. False — DB отвалился после INSERT_ATTEMPTS попыток."""
+    values = dict(
+        tenant_id=call['tenant_id'],
+        caller=call.get('caller'),
+        callee=call.get('callee'),
+        caller_id=call.get('caller_id'),
+        callee_id=call.get('callee_id'),
+        call_start=_iso(call.get('start')),
+        call_end=_iso(call.get('end')),
+        call_status=call.get('call_status'),
+        record_file=call.get('record_file'),
+        transcription_status=0,
+    )
+    for attempt in range(1, INSERT_ATTEMPTS + 1):
         try:
-            conn.execute(ins)
-            conn.commit()
-            logger.info(f'Call success stored to db, call: {call}')
+            with db.begin() as conn:
+                conn.execute(table_calls.insert().values(**values))
+            _counters['db_down'] = False
+            logger.info(f"Call stored, tenant={call['tenant_id']}, "
+                        f"caller={values['caller']}, callee={values['callee']}")
             return True
-        except Exception as e:
-            conn.rollback()
-            logger.error(f'Call fail store to db, call: {call}, {e}')
-            return False
+        except Exception as exc:
+            _counters['db_down'] = True
+            logger.error(f'Call fail store to db (attempt {attempt}): {exc}')
+            if attempt < INSERT_ATTEMPTS:
+                time.sleep(attempt)
+    return False
 
-# сохраняем контакт
-def store_contact_to_db(body):
-    with db.connect() as conn:
+
+def store_contact_to_db(call):
+    """Контакт заводится в границах tenant-а (ТЗ п.9).
+
+    Дедупликация по (tenant_id, phone), а не по phone: один и тот же номер
+    может звонить в пятьдесят компаний и это пять разных контактов.
+    """
+    phone = call.get('caller')
+    tenant_id = call['tenant_id']
+    if not phone:
+        return
+    try:
+        with db.begin() as conn:
+            operator = conn.execute(
+                table_users.select().where(table_users.c.phone == phone)
+            ).fetchone()
+            if operator:
+                return
+
+            existing = conn.execute(
+                table_contacts.select().where(
+                    table_contacts.c.tenant_id == tenant_id,
+                    table_contacts.c.phone == phone)
+            ).fetchone()
+            if existing:
+                return
+
+            conn.execute(table_contacts.insert().values(
+                tenant_id=tenant_id,
+                phone=phone,
+                name='новый контакт',
+                created_at=datetime.now(),
+                updated_at=datetime.now()))
+            logger.info(f'Contact stored, tenant={tenant_id}, phone={phone}')
+    except Exception as exc:
+        logger.error(f'Contact fail store to db, {call}: {exc}')
+
+
+# ---------------------------------------------------------------------- amqp
+def callback(ch, method, properties, body):
+    logger.info(f'Received call {body}')
+
+    try:
         call = json.loads(body)
-        phone = call.get('caller')
-        now = datetime.now(timezone.utc)
-        if phone:            
-            try:
-                # проверяем есть ли в базе полльзователь
-                user_query = table_users.select().where(table_users.c.phone == phone)            
-                user = conn.execute(user_query).fetchone()
-                # если пользователь есть, то завершим
-                if user:
-                    return
+    except Exception as exc:
+        save_to_dlq(f'unparsable json: {exc}', body)
+        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+        _counters['rejected'] += 1
+        return
 
-                # если нет, то проверим есть ли в базе контакт
-                contact_query = table_contacts.select().where(table_contacts.c.phone == phone)
-                contact = conn.execute(contact_query).fetchone()
-                # если есть, то завершим
-                if contact:
-                    return
-                
-                # если нет, то добавим новый контакт
-                ins = table_contacts.insert().values(
-                    phone = phone,
-                    name = 'новый контакт',
-                    call_date = now,
-                    updated_at = now
-                )
-                conn.execute(ins)
-                conn.commit()
-                logger.info(f'Contact success stored to db, call: {call}')
-                return
-            except Exception as e:
-                logger.error(f'Contact fail store to db, call: {call}, {e}')
-                return
+    if not call.get('tenant_id'):
+        # ГЛАВНОЕ ПРАВИЛО ИЗОЛЯЦИИ: без tenant_id не пишем.
+        save_to_dlq('missing tenant_id', body)
+        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+        _counters['rejected'] += 1
+        logger.error(f'Отклонено: в сообщении нет tenant_id, {body}')
+        return
+
+    if not store_to_db(call):
+        # БД недоступна — переотправка в голову очереди устроила бы горячую
+        # петлю, поэтому тело сохраняется в calls_dlq и отпускается.
+        save_to_dlq('db unavailable after retries', body)
+        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+        _counters['rejected'] += 1
+        return
+
+    ch.basic_ack(delivery_tag=method.delivery_tag)
+    _counters['stored'] += 1
+    _counters['last_ok'] = time.time()
+    store_contact_to_db(call)
+
+
+# ----------------------------------------------------------------- heartbeat
+def _heartbeat_loop():
+    client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT)
+    while True:
+        # 'degraded' = процесс жив, но пишет в никуда (MariaDB отвалилась на
+        # последней попытке INSERT). Именно это app_pm никогда не показывал:
+        # он видел только «процесс не запущен».
+        status = 'degraded' if _counters['db_down'] else 'ok'
+        payload = {
+            'status': status,
+            'stored': _counters['stored'],
+            'rejected': _counters['rejected'],
+            'last_ok': _counters['last_ok'],
+            'ts': time.time(),
+        }
+        try:
+            client.set(HEALTH_KEY, json.dumps(payload), ex=HEALTH_TTL)
+        except Exception as exc:
+            logger.error(f'Не удалось записать heartbeat: {exc}')
+        time.sleep(HEALTH_INTERVAL)
+
+
+def run():
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
+
+    while True:
+        try:
+            connection = pika.BlockingConnection(
+                pika.ConnectionParameters(host=RABBIT_HOST, port=RABBIT_PORT))
+            channel = connection.channel()
+            channel.queue_declare(queue=RABBIT_CALLS_QUEUE)
+            channel.basic_qos(prefetch_count=1)
+            channel.basic_consume(queue=RABBIT_CALLS_QUEUE, auto_ack=False,
+                                  on_message_callback=callback)
+            logger.info('Waiting for messages. To exit press CTRL+C')
+            channel.start_consuming()
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            logger.error(f'RabbitMQ недоступен: {exc}, повтор через 5 сек')
+            time.sleep(5)
+
 
 if __name__ == '__main__':
     try:

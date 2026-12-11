@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Компания зарегистрирована</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+        rel="stylesheet">
+</head>
+<body class="bg-light">
+<div class="container py-5">
+  <div class="row justify-content-center">
+    <div class="col-md-8">
+      <div class="card shadow-sm">
+        <div class="card-header bg-success text-white">
+          <h1 class="h4 mb-0">Компания «{{ details.slug }}» зарегистрирована</h1>
+        </div>
+        <div class="card-body">
+          {% if not mailed %}
+            <div class="alert alert-warning">
+              Письмо не отправлено (почта ещё не настроена). Сохраните
+              данные ниже — больше они на этом экране не появятся.
+            </div>
+          {% else %}
+            <p class="text-muted">Пароли отправлены на почту. Здесь — для
+              проверки, скопируйте их в софтфон, если он нужен.</p>
+          {% endif %}
+
+          <table class="table table-sm align-middle">
+            <thead>
+              <tr><th>Номер</th><th>SIP-логин</th><th>SIP-пароль</th>
+                  <th>PIN голосовой почты</th></tr>
+            </thead>
+            <tbody>
+              {% for e in details.extensions %}
+                <tr>
+                  <td>{{ e.exten }}</td>
+                  <td><code>{{ e.endpoint_id }}</code></td>
+                  <td><code>{{ e.password }}</code></td>
+                  <td><code>{{ e.voicemail_pin }}</code></td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+
+          <dl class="row">
+            <dt class="col-sm-4">Очередь</dt>
+            <dd class="col-sm-8"><code>{{ details.queue }}</code></dd>
+            {% if details.did %}
+              <dt class="col-sm-4">Городской номер</dt>
+              <dd class="col-sm-8">{{ details.did }}</dd>
+            {% endif %}
+            <dt class="col-sm-4">Сервер SIP</dt>
+            <dd class="col-sm-8"><code>{{ wss_url }}</code></dd>
+          </dl>
+
+          <a class="btn btn-primary" href="{{ console_url }}/login">Войти в консоль</a>
+          <a class="btn btn-outline-secondary" href="{{ console_url }}/webphone">Веб-телефон</a>
+        </div>
+        <div class="card-footer text-muted small">
+          Ничего перезагружать не нужно: Asterisk читает настройки компании
+          в момент звонка.
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

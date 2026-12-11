@@ -1,5 +1,5 @@
 import logging
-import pika, sys, os, redis, json, re, requests
+import pika, sys, os, redis, json, re, requests, time
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -15,11 +15,18 @@ CLIENT_INFO_URL = os.environ.get('CLIENT_INFO_URL', "")
 RABBIT_EVENTS_EXCHANGE = os.environ.get('RABBIT_EVENTS_EXCHANGE', 'events')
 RABBIT_APP_CALL_EVENTS_QUEUE = os.environ.get('RABBIT_APP_CALL_EVENTS_QUEUE', 'events')
 
+# Heartbeat состояния (ТЗ п.4): сервис сам пишет своё состояние в Redis,
+# консоль читает. app_pm удалён.
+SERVICE_NAME = 'app_call'
+HEALTH_TTL = 30
+HEALTH_INTERVAL = 10
+
+
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger(__name__)
 
 def uniqueid_to_timestamp(uniqueid):
-    ts = int(re.search('\d{10}', uniqueid)[0])
+    ts = int(re.search(r'\d{10}', uniqueid)[0])
     return ts
 
 def get_redis_client():
@@ -55,7 +62,7 @@ def get_client_id(msisdn):
     else:
         return None
 
-def dial_begin(uniqueid, caller, callee, start, call_status):
+def dial_begin(uniqueid, caller, callee, start, call_status, tenant_id=None):
     caller_id = get_client_id(caller)
     call = {'uniqueid': uniqueid,
             'start': start, 
@@ -65,6 +72,7 @@ def dial_begin(uniqueid, caller, callee, start, call_status):
             'caller_id': caller_id, 
             'callee_id': None, 
             'call_status': call_status, 
+            'tenant_id': tenant_id,
             'record_file': None}    
     logger.info(f'DialBegin, start processing, call: {call}')    
     redis_set(uniqueid, call)
@@ -74,7 +82,10 @@ def varset(uniqueid, record_file):
     call = redis_get(uniqueid)
     logger.info(f'VarSet, start processing, call: {call}, record_file: {record_file}')  
     if call is not None:
-        record_file =  record_file.replace("/var/spool/asterisk/monitor", "")
+        # Храним путь относительно корня статики Asterisk, а не абсолютный путь
+        # внутри контейнера: вид записи теперь на tenant,
+        # /var/spool/asterisk/recordings/<tenant_id>/<call_id>.wav
+        record_file = record_file.replace("/var/spool/asterisk", "")
         call['record_file'] = record_file  
         redis_set(uniqueid, call)
         logger.info(f'VarSet processed, call stored in redis: {call}')  
@@ -126,7 +137,13 @@ def event_parse_and_route(body):
         ts = uniqueid_to_timestamp(uniqueid)
         start = datetime.fromtimestamp(ts).isoformat()  #.strftime('%Y-%m-%d %H:%M:%S')     
         call_status = event['params']['ChannelStateDesc']
-        dial_begin(uniqueid, caller, callee, start, call_status)
+        # tenant_id проставил app_ami по Context -> tenant_context_map.
+        # Без него app_db отклонит запись — здесь только прозрачно переносим.
+        tenant_id = event['params'].get('tenant_id')
+        if not tenant_id:
+            logger.warning(f'DialBegin без tenant_id, Context='
+                           f'{event["params"].get("Context")}, uniqueid={uniqueid}')
+        dial_begin(uniqueid, caller, callee, start, call_status, tenant_id)
         
     elif event['event'] == 'DialEnd' and event['params']['DialStatus'] in ['CANCEL','BUSY','NOANSWER','ANSWER']:
         # Конец дозвона
@@ -150,7 +167,36 @@ def callback(ch, method, properties, body):
     #logger.info(f'Received new event: {body}')
     event_parse_and_route(body)
         
+def _heartbeat_loop():
+    """Heartbeat в Redis вместо удалённого app_pm (ТЗ п.4).
+
+    'ok' только если Redis реально доступен: healthcheck контейнера жив,
+    но канал в Asterisk может лежать — консоль должна это показывать.
+    """
+    import threading
+    while True:
+        payload = {'ts': datetime.now().isoformat()}
+        status = 'ok'
+        try:
+            r = get_redis_client()
+            r.ping()
+            r.set(f'scc:health:{SERVICE_NAME}', json.dumps(payload), ex=HEALTH_TTL)
+        except Exception as exc:
+            status = 'degraded'
+            logger.error(f'heartbeat: Redis недоступен: {exc}')
+            try:
+                redis.Redis(host=REDIS_HOST, port=REDIS_PORT).set(
+                    f'scc:health:{SERVICE_NAME}',
+                    json.dumps({**payload, 'status': status}), ex=HEALTH_TTL)
+            except Exception:
+                pass
+        time.sleep(HEALTH_INTERVAL)
+
+
 def run():
+    import threading
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
+
     with pika.BlockingConnection(pika.ConnectionParameters(host=RABBIT_HOST)) as connection:
         channel = connection.channel()
         channel.exchange_declare(exchange=RABBIT_EVENTS_EXCHANGE, exchange_type='fanout')
@@ -160,6 +206,7 @@ def run():
         channel.basic_consume(queue=queue_name, auto_ack=True, on_message_callback=callback)
         logger.info('[*] Waiting for messages. To exit press CTRL+C')
         channel.start_consuming()
+
 
 if __name__ == '__main__':
     try:

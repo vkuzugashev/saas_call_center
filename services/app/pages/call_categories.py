@@ -2,6 +2,7 @@
 from flask import Blueprint, current_app, flash, redirect, render_template, request, url_for
 from flask_login import login_required
 from models.model import get_db, CallCategory
+from pages.auth import admin_required
 
 categories_bp = Blueprint('categories_bp', __name__, template_folder='../templates/call_categories')
 
@@ -10,6 +11,7 @@ def get_session():
 
 @categories_bp.route('/call_categories', methods=['GET', 'POST'])
 @login_required
+@admin_required
 def call_categories():
     """
     Обработчик для отображения и добавления категорий вызовов.
@@ -49,6 +51,7 @@ def call_categories():
 
 @categories_bp.route('/call_categories/edit/<int:id>', methods=['GET', 'POST'])
 @login_required
+@admin_required
 def edit_call_category(id):
     """
     Обработчик для редактирования категории вызова.
@@ -107,6 +110,7 @@ def edit_call_category(id):
 
 @categories_bp.route('/call_categories/delete/<int:id>', methods=['GET'])
 @login_required
+@admin_required
 def delete_call_category_confirmation(id):
     """
     Обработчик для отображения страницы подтверждения удаления категории вызова.
@@ -128,6 +132,7 @@ def delete_call_category_confirmation(id):
 
 @categories_bp.route('/call_categories/delete/<int:id>', methods=['POST'])
 @login_required
+@admin_required
 def delete_call_category(id):
     """
     Обработчик для удаления категории вызова.

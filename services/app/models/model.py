@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import os
 from typing import Optional
 from flask_login import UserMixin
-from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Integer, SmallInteger, String, Text, create_engine, func, select
+from sqlalchemy import JSON, Boolean, BigInteger, Column, DateTime, ForeignKey, Integer, SmallInteger, String, Text, create_engine, func, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session, sessionmaker
 from werkzeug.security import generate_password_hash, check_password_hash
 import hashlib
@@ -33,15 +33,47 @@ class Base(DeclarativeBase):
         onupdate=func.now()         # Обновляем время при каждом обновлении записи        
     )
 
+
+class AsteriskBase(DeclarativeBase):
+    """Отдельный Base для таблиц, которым принадлежит Asterisk.
+
+    У ps_endpoints / ps_auths / ps_aors нет колонки updated_at — её добавлял
+    общий Base, и любой INSERT через эти модели падал с «Unknown column
+    'updated_at' in 'field list'». Разделяем намеренно: наша схема и схема
+    Asterisk живут по разным правилам.
+    """
+    __abstract__ = True
+
+
+class LogBase(DeclarativeBase):
+    """Таблицы без updated_at.
+
+    calls — партиционированная таблица журнала, в которую идёт постоянная
+    запись. Колонка DATETIME с ON UPDATE CURRENT_TIMESTAMP там стоит дорогих
+    страниц и ни на что не влияет: строка звонка не «редактируется», она
+    дописывается (call_end, transcription_status). Схема задаётся initdb, и
+    соответствовать ей должен и класс.
+    """
+    __abstract__ = True
+
+
+
 class User(Base, UserMixin):
     __tablename__ = 'users'
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    # Компания пользователя. NULL только у технического/супер-администратора:
+    # весь выборочный код обязан требовать совпадения tenant_id с tenant_id
+    # строки calls, иначе журнал одной компании виден другой.
+    tenant_id: Mapped[Optional[str]] = mapped_column(String(32), index=True)
     username: Mapped[str] = mapped_column(String(50), unique=True)
     fio: Mapped[str] = mapped_column(String(200))
     phone: Mapped[str] = mapped_column(String(11))
     # Хранится хеш пароля   
     password_hash: Mapped[str] = mapped_column(String(256), use_existing_column=True)  # Хранится хеш пароля    
+    # Администратор компании: вправе менять номера, транк и входящий маршрут.
+    # Оператор — только журнал и контакты своей компании.
+    is_admin: Mapped[int] = mapped_column(SmallInteger, default=0)
 
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)
@@ -52,35 +84,163 @@ class User(Base, UserMixin):
     def __repr__(self):
         return f'<User {self.username}>'
 
-class Call(Base):
+class Call(LogBase):
     __tablename__ = 'calls'
     
-    id: Mapped[int] = mapped_column(primary_key=True)
-    caller: Mapped[str] = mapped_column(String(11))
-    callee: Mapped[str] = mapped_column(String(11))
-    call_start: Mapped[datetime]
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # Схема таблицы — services/mariadb/initdb/03-calls.sql (партиционирование по
+    # call_start). PK составной (id, call_start), требование партиционированной
+    # таблицы; выборки по id остаются валидными.
+    tenant_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    caller: Mapped[str] = mapped_column(String(24))
+    callee: Mapped[str] = mapped_column(String(24))
+    caller_id: Mapped[Optional[str]] = mapped_column(String(64))
+    callee_id: Mapped[Optional[str]] = mapped_column(String(64))
+    contact_id: Mapped[Optional[int]] = mapped_column(BigInteger)
+    call_start: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
     call_end: Mapped[Optional[datetime]]
-    call_status: Mapped[str] = mapped_column(String(12))
+    call_status: Mapped[str] = mapped_column(String(50))
+    category_id: Mapped[Optional[int]] = mapped_column(Integer)
     record_file: Mapped[Optional[str]] = mapped_column(String(255))
     transcription_id: Mapped[Optional[str]] = mapped_column(String(255))
     transcription_status: Mapped[int] = mapped_column(default=0)
-    transcription: Mapped[Optional[str]] = mapped_column(Text)
-    dialog: Mapped[Optional[str]] = mapped_column(Text)
+    # transcription / dialog убраны: текст лежит в call_transcriptions.
     
     def __repr__(self):
         return f'<Call {self.caller} -> {self.callee}>'
 
 
+class CallTranscription(Base):
+    """Текст транскрибации и саммари — отдельной таблицей (ТЗ п.8).
+
+    10-50 КБ текста на звонок в самой горячей таблице журнала раздувают
+    страницы и замедляют выборку списка звонков.
+    """
+    __tablename__ = 'call_transcriptions'
+
+    call_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    text: Mapped[Optional[str]] = mapped_column(Text)
+    dialog: Mapped[Optional[str]] = mapped_column(Text)
+    summary: Mapped[Optional[str]] = mapped_column(Text)
+    summary_requested: Mapped[int] = mapped_column(SmallInteger, default=0)
+    summary_status: Mapped[int] = mapped_column(SmallInteger, default=0)
+    attempts: Mapped[int] = mapped_column(SmallInteger, default=0)
+
+
+class TenantInboundConfig(Base):
+    """tenant_inbound_config — настройки входящего звонка (ТЗ п.7, экран 2).
+
+    Одна строка на компанию. Это замена «строки в realtime extensions» для
+    варианта «наполняет»: диалплан [tenant-in] читает эти поля через func_odbc
+    в момент звонка, поэтому после UPDATE не нужен ни reload, ни перезапуск.
+
+    greeting_file — путь относительно каталога sounds/ и БЕЗ расширения:
+    Asterisk сам подставит доступный формат (tenant/acme/greeting).
+    """
+    __tablename__ = 'tenant_inbound_config'
+
+    tenant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    queue_name: Mapped[str] = mapped_column(String(128))
+    greeting_file: Mapped[str] = mapped_column(String(255), default='')
+    timeout_seconds: Mapped[int] = mapped_column(Integer, default=60)
+    voicemail_exten: Mapped[Optional[str]] = mapped_column(String(24))
+    recording: Mapped[int] = mapped_column(SmallInteger, default=1)
+
+
+class TenantDidMap(LogBase):
+    """tenant_did_map — городской номер -> компания (читает func_odbc).
+
+    Без updated_at: таблица только читается диалпланом и перезаписывается
+    экраном «Транки», колонка не нужна. Логическая группа с calls — отсюда
+    LogBase, а не Base.
+    """
+    __tablename__ = 'tenant_did_map'
+
+    did: Mapped[str] = mapped_column(String(24), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), nullable=False,
+                                           index=True)
+    trunk_endpoint: Mapped[Optional[str]] = mapped_column(String(80))
+
+
+class Queue(LogBase):
+    """queue_table — realtime-очередь app_queue (семья "queues").
+
+    Схема принадлежит Asterisk, поэтому колонки — ровно те, что читает
+    app_queue.c, а имена опций с дефисом пишутся через подчёркивание.
+    Очереди НЕТ в queues.conf: одна строка в файле заставила бы app_queue
+    игнорировать БД и вернула бы queue reload.
+    """
+    __tablename__ = 'queue_table'
+
+    name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    tenant_id: Mapped[Optional[str]] = mapped_column(String(32), index=True)
+    context: Mapped[Optional[str]] = mapped_column(String(80))
+    musicclass: Mapped[Optional[str]] = mapped_column(String(80))
+    strategy: Mapped[Optional[str]] = mapped_column(String(16))
+    timeout: Mapped[Optional[int]] = mapped_column(Integer)
+    retry: Mapped[Optional[int]] = mapped_column(Integer)
+    wrapuptime: Mapped[Optional[int]] = mapped_column(Integer)
+    maxlen: Mapped[Optional[int]] = mapped_column(Integer)
+    description: Mapped[Optional[str]] = mapped_column(String(255))
+
+
+class QueueMember(LogBase):
+    """queuemember_table — члены очереди (семья "queue_members").
+
+    Колонка называется queue_name, не name, и обязательны paused / uniqueid /
+    reason_paused: app_queue при загрузке модуля проверяет их наличие и
+    отказывается работать с realtime-очередями без них (app_queue.c).
+    """
+    __tablename__ = 'queuemember_table'
+
+    uniqueid: Mapped[int] = mapped_column(Integer, primary_key=True,
+                                          autoincrement=True)
+    queue_name: Mapped[str] = mapped_column(String(128), index=True)
+    tenant_id: Mapped[Optional[str]] = mapped_column(String(32), index=True)
+    interface: Mapped[str] = mapped_column(String(128))
+    membername: Mapped[Optional[str]] = mapped_column(String(128))
+    state_interface: Mapped[Optional[str]] = mapped_column(String(128))
+    paused: Mapped[int] = mapped_column(SmallInteger, default=0)
+    penalty: Mapped[Optional[int]] = mapped_column(Integer)
+    reason_paused: Mapped[Optional[str]] = mapped_column(String(80))
+
+
+class TrunkProvider(Base):
+    """trunk_providers — справочник операторов связи (ТЗ п.7, экран 3).
+
+    Ведёт площадка, не клиент: добавление провайдера означает identify по
+    домену в pjsip.conf, а это файл и reload. Клиент лишь выбирает из списка.
+    """
+    __tablename__ = 'trunk_providers'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    host: Mapped[str] = mapped_column(String(200))
+    port: Mapped[int] = mapped_column(Integer, default=5060)
+    scheme: Mapped[str] = mapped_column(String(10), default='sip')
+    allow: Mapped[str] = mapped_column(String(100), default='alaw,ulaw')
+    active: Mapped[int] = mapped_column(SmallInteger, default=1)
+
+    def __repr__(self):
+        return f'<TrunkProvider {self.name}>'
+
+
 class Contact(Base):
-    __tablename__ = 'contacts'
-    
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(100))
-    phone: Mapped[str] = mapped_column(String(11))
-    call_date: Mapped[Optional[datetime]]
-    is_lead: Mapped[bool] = mapped_column(default=True)
-    note: Mapped[Optional[str]] = mapped_column(Text)
-    orders: Mapped[Optional[dict]] = mapped_column(JSON)
+    """Контакты компании (ТЗ п.9).
+
+    Заменил таблицу contacts: прежняя была одна на всех, и оператор одной
+    компании видел ФИО и договоры клиента другой.
+    """
+    __tablename__ = 'tenant_contacts'
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    phone: Mapped[str] = mapped_column(String(24))
+    email: Mapped[Optional[str]] = mapped_column(String(200))
+    tags: Mapped[Optional[str]] = mapped_column(String(255))
+
 
     def __repr__(self):
         return f'<Contact {self.name}>'
@@ -96,40 +256,91 @@ class CallCategory(Base):
         return f'<CallCategory {self.name}>'
 
 
-class PJSIPEndpoint(Base):
+class PJSIPEndpoint(AsteriskBase):
+    """ps_endpoints — таблица Asterisk, а не наша.
+
+    Колонки строго те, что объявлены в
+    services/mariadb/initdb/01-realtime-asterisk.sql. Раньше здесь висели
+    department и fio с ForeignKey на ps_aors/ps_auths:
+
+      * department/fio — не поля endpoint-а, sorcery их не знает; человекочитаемые
+        данные переехали в tenant_extensions;
+      * ForeignKey в реальной схеме Asterisk нет (см. contrib/ast-db-manage), и
+        он заставлял бы вставлять aor/auth раньше endpoint-а;
+      * updated_at от общего Base в таблице Asterisk тоже нет — поэтому класс
+        наследует AsteriskBase.
+    """
     __tablename__ = "ps_endpoints"
-    
-    id: Mapped[str] = mapped_column(String(11), primary_key=True)
-    department: Mapped[str] = mapped_column(String(100))    
-    fio: Mapped[str] = mapped_column(String(200))
-    transport: Mapped[str] = mapped_column(String(80), default="transport-udp-nat")
-    aors: Mapped[str] = mapped_column(String(11), ForeignKey("ps_aors.id", ondelete="CASCADE"))
-    auth: Mapped[str] = mapped_column(String(11), ForeignKey("ps_auths.id", ondelete="CASCADE"))
-    context: Mapped[str] = mapped_column(String(80), default="internal")
-    direct_media: Mapped[bool] = mapped_column(default=False)
-    disallow: Mapped[str] = mapped_column(String(80), default="all")
-    allow: Mapped[str] = mapped_column(String(80), default="opus,alaw,ulaw,h264,vp8")
-    rewrite_contact: Mapped[bool] = mapped_column(default=True)
-    media_address: Mapped[str] = mapped_column(String(80), default="asterisk")
-    rtp_symmetric: Mapped[bool] = mapped_column(default=True)
-    language: Mapped[str] = mapped_column(String(10), default="ru")    
-    
+
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    transport: Mapped[Optional[str]] = mapped_column(String(40))
+    aors: Mapped[Optional[str]] = mapped_column(String(200))
+    auth: Mapped[Optional[str]] = mapped_column(String(40))
+    context: Mapped[Optional[str]] = mapped_column(String(40))
+    disallow: Mapped[Optional[str]] = mapped_column(String(200))
+    allow: Mapped[Optional[str]] = mapped_column(String(200))
+    direct_media: Mapped[Optional[str]] = mapped_column(String(20))
+    rewrite_contact: Mapped[Optional[str]] = mapped_column(String(20))
+    media_address: Mapped[Optional[str]] = mapped_column(String(80))
+    rtp_symmetric: Mapped[Optional[str]] = mapped_column(String(20))
+    dtls_auto_generate_cert: Mapped[Optional[str]] = mapped_column(String(20))
+    webrtc: Mapped[Optional[str]] = mapped_column(String(20))
+    language: Mapped[Optional[str]] = mapped_column(String(40))
+    tenantid: Mapped[Optional[str]] = mapped_column(String(80))
+
+
+class Tenant(Base):
+    """Компания. plan/status/max_* — то, чем отличается тариф (ТЗ п.7)."""
+    __tablename__ = 'tenants'
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    plan: Mapped[str] = mapped_column(String(16), default='free')
+    status: Mapped[str] = mapped_column(String(16), default='trial')
+    max_extensions: Mapped[int] = mapped_column(Integer, default=5)
+    max_trunks: Mapped[int] = mapped_column(Integer, default=1)
+    monthly_call_limit: Mapped[int] = mapped_column(Integer, default=100)
+    email: Mapped[Optional[str]] = mapped_column(String(200))
+
+
+class TenantExtension(Base):
+    """tenant_extensions — наш справочник номеров (ТЗ п.6.3, экран 1).
+
+    Экран «Абоненты» работает от этой таблицы, а ps_endpoints / ps_auths /
+    ps_aors остаются зеркалом для Asterisk.
+    """
+    __tablename__ = 'tenant_extensions'
+
+    tenant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    exten: Mapped[str] = mapped_column(String(5), primary_key=True)
+    endpoint_id: Mapped[str] = mapped_column(String(80), unique=True)
+    username: Mapped[str] = mapped_column(String(80))
+    password: Mapped[str] = mapped_column(String(16))
+    callerid: Mapped[str] = mapped_column(String(80))
+    fio: Mapped[str] = mapped_column(String(200), default='')
+    department: Mapped[str] = mapped_column(String(100), default='')
+    webrtc_enabled: Mapped[int] = mapped_column(SmallInteger, default=1)
+    is_trunk: Mapped[int] = mapped_column(SmallInteger, default=0)
+    # Ссылка на справочник провайдеров площадки (только для is_trunk=1).
+    provider_id: Mapped[Optional[int]] = mapped_column(Integer)
+
     def __repr__(self):
-        return f'<PJSIPEndpoint {self.transport}>' ,
+        return f'<TenantExtension {self.tenant_id}:{self.exten}>'
+
 
 # Таблица pjsip_aors
-class PJSIPAor(Base):
+class PJSIPAor(AsteriskBase):
     __tablename__ = 'ps_aors'
     
     id: Mapped[str] = mapped_column(String(80), primary_key=True)
     max_contacts: Mapped[int] = mapped_column(default=1)
     qualify_frequency: Mapped[int] = mapped_column(default=60)
-    remove_existing: Mapped[bool] = mapped_column(default=True)
-    contact: Mapped[Optional[str]] = mapped_column(String(80))
+    remove_existing: Mapped[str] = mapped_column(String(20), default='yes')
+    contact: Mapped[Optional[str]] = mapped_column(String(256))
 
 
 # Таблица pjsip_authentications
-class PJSIPAuth(Base):
+class PJSIPAuth(AsteriskBase):
     __tablename__ = 'ps_auths'
     
     id: Mapped[str] = mapped_column(String(80), primary_key=True)
@@ -145,9 +356,19 @@ class PJSIPAuth(Base):
 
 
 def init_db():
-    """Создаёт таблицы и инициализирует начальные данные."""
-    Base.metadata.create_all(bind=engine)
-    print("✅ Таблицы созданы.")
+    """Создаёт ТОЛЬКО users и инициализирует учётку менеджера.
+
+    Раньше здесь стоял Base.metadata.create_all() без списка таблиц. Пока
+    схема жила только в этом коде это работало, но с появлением
+    services/mariadb/initdb/ он становился вторым, конкурирующим источником
+    схемы: calls он создавал НЕпартиционированной и без tenant_id, а
+    ps_* — без колонок Asterisk. Таблица, уже созданная initdb, просто
+    пропускалась, и расхождение всплывало только при первом звонке.
+    Все остальные таблицы обязана создавать initdb.
+    """
+    Base.metadata.create_all(bind=engine, tables=[User.__table__])
+    print("✅ Таблица users готова.")
+
 
     # Используем контекст сессии
     with Session(engine) as session:
@@ -158,7 +379,8 @@ def init_db():
             manager = User(
                 username=MANAGER_USER,
                 fio='администратор',
-                phone='0000'
+                phone='0000',
+                is_admin=1
             )
             manager.set_password(MANAGER_PWD)
             session.add(manager)

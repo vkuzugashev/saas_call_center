@@ -6,4 +6,6 @@ requests
 pandas
 openpyxl
 sqlalchemy
+redis
+
 

@@ -43,13 +43,13 @@
     <tbody>
         {% for ep in extens %}
         <tr>
-            <td>{{ ep.PJSIPEndpoint.id }}</td>
-            <td>{{ ep.PJSIPEndpoint.department }}</td>
+            <td>{{ ep.exten }}</td>
+            <td>{{ ep.department }}</td>
             <td>{{ ep.username }}</td>
-            <td>{{ ep.PJSIPEndpoint.fio }}</td>
+            <td>{{ ep.fio }}</td>
             <td>
-                <a href="{{ url_for('extens_bp.edit_exten', id=ep.PJSIPEndpoint.id) }}" class="btn btn-primary btn-sm">Редактировать</a>
-                <a href="{{ url_for('extens_bp.delete_exten', id=ep.PJSIPEndpoint.id) }}" class="btn btn-danger btn-sm">Удалить</a>
+                <a href="{{ url_for('extens_bp.edit_exten', exten=ep.exten) }}" class="btn btn-primary btn-sm">Редактировать</a>
+                <a href="{{ url_for('extens_bp.delete_exten', exten=ep.exten) }}" class="btn btn-danger btn-sm">Удалить</a>
             </td>
         </tr>
         {% endfor %}

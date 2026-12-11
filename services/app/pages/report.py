@@ -1,15 +1,22 @@
 from flask import Blueprint, current_app, render_template, send_file
-from flask_login import login_required
+from flask_login import current_user, login_required
 from datetime import datetime, timedelta
 import pandas as pd
 from io import BytesIO
 from sqlalchemy import select
 from models.model import get_db, User, Call
+from pages.auth import tenant_filter
 
 report_bp = Blueprint('report_bp', __name__, template_folder='../templates/report')
 
 def get_session():
     return next(get_db())
+
+
+def tenant_filter(query):
+    """Отчёт считается по звонкам своей компании (ТЗ п.3, экран 4)."""
+    return tenant_filter(query, Call.tenant_id)
+
 
 @report_bp.route('/report', methods=['GET', 'POST'])
 @login_required
@@ -24,7 +31,8 @@ def report():
     start_date = datetime.now() - timedelta(days=30)
     
     with get_session() as session:
-        calls = session.query(Call).filter(Call.call_start >= start_date).all()
+        calls = tenant_filter(session.query(Call)).filter(
+            Call.call_start >= start_date).all()
 
         # Группируем данные по звонящему и отделу
         callees = {}
@@ -44,10 +52,9 @@ def report():
             if call.call_end:
                 callees[callee]['duration'] += call.call_end - call.call_start
 
-            if callee.department is None:
-                department_name = unknown_department_name
-            else:
-                department_name = callee.department        
+            # У User нет колонки department — раньше здесь был
+            # callee.department, то есть AttributeError на первом же отчёте.
+            department_name = getattr(callee, 'department', None) or unknown_department_name
             
             if department_name not in departments:
                 departments[department_name] = {'count': 0, 'duration': timedelta()}
@@ -72,7 +79,8 @@ def download_report():
     start_date = datetime.now() - timedelta(days=30)
     
     with get_session() as session:
-        calls = session.query(Call).filter(Call.call_start >= start_date).all()
+        calls = tenant_filter(session.query(Call)).filter(
+            Call.call_start >= start_date).all()
 
         # Группируем данные по звонящему и отделу
         callers = {}
@@ -80,27 +88,33 @@ def download_report():
         
         for call in calls:
             caller = session.query(User).filter(User.username == call.caller).first()
-        
+            # Caller может не найтись (звонок с внешнего номера) — раньше это
+            # давало KeyError на None на первом же отчёте.
+            if caller is None:
+                continue
+
             if caller not in callers:
                 callers[caller] = {'count': 0, 'duration': timedelta()}
-
+        
             callers[caller]['count'] += 1
         
             if call.call_end:
                 callers[caller]['duration'] += call.call_end - call.call_start
 
-            if caller.department not in departments:
-                departments[caller.department] = {'count': 0, 'duration': timedelta()}
-
-            departments[caller.department]['count'] += 1
+            department_name = getattr(caller, 'department', None) or 'Не определен'
+            if department_name not in departments:
+                departments[department_name] = {'count': 0, 'duration': timedelta()}
+        
+            departments[department_name]['count'] += 1
         
             if call.call_end:
-                departments[caller.department]['duration'] += call.call_end - call.call_start
+                departments[department_name]['duration'] += call.call_end - call.call_start
 
         # Создаем DataFrame для звонков
         callers_df = pd.DataFrame.from_dict(callers, orient='index')
         callers_df['username'] = callers_df.index.map(lambda x: x.username)
-        callers_df['department'] = callers_df.index.map(lambda x: x.department)
+        callers_df['department'] = callers_df.index.map(
+            lambda x: getattr(x, 'department', None) or 'Не определен')
         callers_df.reset_index(drop=True, inplace=True)
 
         # Создаем DataFrame для отделов

@@ -1,29 +1,31 @@
 
-import json
 from flask import Blueprint, render_template, current_app
 from flask_login import login_required
-import requests
 
 settings_bp = Blueprint('settings_bp', __name__, template_folder='../templates/settings')
+
+from pages.health import build_status
+
 
 @settings_bp.route('/settings', methods=['GET', 'POST'])
 @login_required
 def settings():
    """
-   Обработчик для отображения и изменения настроек.
+   Обработчик для отображения настроек и состояния сервисов.
 
-   Returns:
-       Response: Ответ сервера.
+   Раньше список «Up/Exited» приходил с MANAGEMENT_CONSOLE_URL — то есть из
+   app_pm, который опрашивал докер-сокет. app_pm удалён: он умел отвечать
+   только «запущен ли процесс», а compose поднимает процесс сам, поэтому к
+   моменту ответа он всегда был запущен. Теперь состояние приходит от самих
+   сервисов (heartbeat в Redis) — см. pages/health.py.
    """
-   url = current_app.config['MANAGEMENT_CONSOLE_URL']
-   service_statuses = {}
-
-   response = requests.get(f'{url}/service/status/all')
-   if response.status_code == 200:
-      service_statuses = json.loads(response.text)
+   payload = build_status()
+   services = payload.get('services', {})
 
    context = {
       'modules':  current_app.config['modules'],
-      'services': service_statuses
+      'services': services,
+      'overall':  payload.get('status'),
    }
    return render_template('settings.html', **context)
+
