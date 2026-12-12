@@ -16,13 +16,39 @@ import importlib.util
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def load(name, relpath):
-    """Оба сервиса называются app.py — обычный import вернул бы один из них."""
-    spec = importlib.util.spec_from_file_location(name,
-                                                  os.path.join(ROOT, relpath))
+def load(name, relpath, package=False):
+    """Оба сервиса называются app.py — обычный import вернул бы один из них.
+
+    package=True — для сервисов с собственным пакетом models/ (app_new_call,
+    app_db): каталог сервиса добавляется в sys.path, иначе их
+    `from models.model import ...` падает с ModuleNotFoundError. Путь и кэш
+    модулей возвращаются как были: без этого второй load() подхватил бы models
+    первого сервиса и молча тестировал не ту схему.
+    """
+    path = os.path.join(ROOT, relpath)
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    if not package:
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _model_keys():
+        return [k for k in sys.modules if k == 'models' or k.startswith('models.')]
+
+    svc_dir = os.path.dirname(path)
+    saved_path = list(sys.path)
+    saved_models = {k: sys.modules[k] for k in _model_keys()}
+    for k in saved_models:
+        del sys.modules[k]
+    sys.path.insert(0, svc_dir)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = saved_path
+        for k in _model_keys():
+            del sys.modules[k]
+        sys.modules.update(saved_models)
     return mod
 
 
@@ -158,6 +184,82 @@ eq('ключ снят из Redis после публикации', '100.1' in _s
 # этому ключу нет, второй Hangup не должен выдумать строку без tenant_id.
 ev('Hangup', Uniqueid='999.9', Linkedid='999.9')
 eq('висячий Hangup не породил второго звонка', len(_published), 1)
+
+# ---------------------------------------------------------------- Правка В
+# Пропущенный входящий: ТЗ п.9.2 требует ровно call_status='missed', а для
+# исходящего важна ПРИЧИНА (NOANSWER/BUSY/CANCEL) — оператору надо видеть,
+# почему не дозвонились. Разные semantics у одного поля, и проверяется именно
+# граница между ними.
+print('app_call: пропущенный входящий vs причина неудозвона исходящего')
+
+_store.clear()
+_published.clear()
+ev('DialBegin', Uniqueid='200.1', Linkedid='200.1', CallerIDNum='79990003344',
+   DialString='PJSIP/acme-2001', ChannelStateDesc='RINGING',
+   Context='from-pstn', tenant_id='acme')
+ev('DialEnd', Uniqueid='200.1', Linkedid='200.1', DialStatus='NOANSWER')
+ev('Hangup', Uniqueid='200.1', Linkedid='200.1')
+eq('входящий определён по контексту from-pstn',
+   _published and _published[0].get('direction'), 'inbound')
+eq('входящий без ответа -> missed',
+   _published and _published[0].get('call_status'), 'missed')
+
+_store.clear()
+_published.clear()
+ev('DialBegin', Uniqueid='300.1', Linkedid='300.1', CallerIDNum='100',
+   DialString='PJSIP/79990005566', ChannelStateDesc='RINGING',
+   Context='tenant-internal', tenant_id='acme')
+ev('DialEnd', Uniqueid='300.1', Linkedid='300.1', DialStatus='BUSY')
+ev('Hangup', Uniqueid='300.1', Linkedid='300.1')
+eq('исходящий остаётся исходящим',
+   _published and _published[0].get('direction'), 'outbound')
+eq('исходящий сохраняет причину, а не missed',
+   _published and _published[0].get('call_status'), 'BUSY')
+
+# ---------------------------------------------------------------- Правка Г
+print('app_new_call: исходящий webhook (URL пустой -> ни одного POST)')
+import asyncio
+import time as _time
+
+nc = load('nc_app', os.path.join('services', 'app_new_call', 'app.py'),
+          package=True)
+
+_posts = []
+
+
+def _fake_post(url, payload):
+    _posts.append((url, payload))
+    return 200
+
+
+nc._post = _fake_post
+# Настройки заводятся в кэше напрямую: _deliver читает их через
+# _load_webhook_config, а гонять ради теста настоящую БД не нужно.
+_fresh = _time.time() + 600
+_all_on = {'ev_start': 1, 'ev_end': 1, 'ev_missed': 1, 'ev_lead': 1}
+nc._webhook_cache['on'] = (dict(url='http://crm/hook', **_all_on), _fresh)
+nc._webhook_cache['nourl'] = (dict(url='', **_all_on), _fresh)
+nc._webhook_cache['off'] = (dict(url='http://crm/hook', ev_start=0, ev_end=0,
+                                 ev_missed=0, ev_lead=0), _fresh)
+
+asyncio.run(nc._deliver(('on', 'call_start', {'caller': '79990003344'})))
+eq('настроенный URL -> POST ушёл', len(_posts), 1)
+eq('event и tenant_id в теле',
+   (_posts[0][1].get('event'), _posts[0][1].get('tenant_id')),
+   ('call_start', 'on'))
+eq('счётчик webhook_sent вырос', nc._counters['webhook_sent'], 1)
+
+asyncio.run(nc._deliver(('nourl', 'call_start', {})))
+eq('пустой URL -> ни одного POST (ТЗ п.9.4)', len(_posts), 1)
+
+asyncio.run(nc._deliver(('off', 'missed', {})))
+eq('выключенная галочка события -> POST не слан', len(_posts), 1)
+
+# Значение None в кэше = «строки в tenant_webhook нет» (кэш хранит и отсутствие
+# настройки). Без этого кейс лез бы в настоящую БД и ждал таймаут соединения.
+nc._webhook_cache['none'] = (None, _fresh)
+asyncio.run(nc._deliver(('none', 'call_start', {})))
+eq('tenant без строки в tenant_webhook -> POST не слан', len(_posts), 1)
 
 print(f'\nПРОБЛЕМ: {fail}')
 sys.exit(1 if fail else 0)

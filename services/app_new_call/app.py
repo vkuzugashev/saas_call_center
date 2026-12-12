@@ -29,9 +29,13 @@ from websockets.exceptions import ConnectionClosed
 from sqlalchemy import select
 from dotenv import load_dotenv
 
-from models.model import db, table_users, table_contacts
+import urllib.request
+import urllib.error
+
+from models.model import db, table_users, table_contacts, table_webhook
 
 load_dotenv()
+
 
 LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO')
 RABBIT_HOST = os.environ.get('RABBIT_HOST', 'rabbitmq')
@@ -57,6 +61,18 @@ HEALTH_INTERVAL = 10
 CONTACT_CACHE_TTL = 60
 CONTACT_CACHE_MAX = 5000
 
+# --- исходящий webhook (Правка Г, ТЗ п.9.4) ---------------------------------
+WEBHOOK_TIMEOUT = float(os.environ.get('WEBHOOK_TIMEOUT', '5'))
+WEBHOOK_ATTEMPTS = int(os.environ.get('WEBHOOK_ATTEMPTS', '3'))
+WEBHOOK_BACKOFF = float(os.environ.get('WEBHOOK_BACKOFF', '2'))
+# Настройка читается на каждый звонок быть не должна (та же таблица, что и у
+# консоли), но и вечно висеть не может: клиент поменял URL — ждать час нельзя.
+WEBHOOK_CACHE_TTL = int(os.environ.get('WEBHOOK_CACHE_TTL', '30'))
+WEBHOOK_QUEUE_MAX = int(os.environ.get('WEBHOOK_QUEUE_MAX', '1000'))
+# Событие -> колонка-флаг в tenant_webhook.
+WEBHOOK_FLAGS = {'call_start': 'ev_start', 'call_end': 'ev_end',
+                 'missed': 'ev_missed', 'new_lead': 'ev_lead'}
+
 AMQP_URL = os.environ.get('AMQP_URL') or f'amqp://guest:guest@{RABBIT_HOST}/'
 
 logging.basicConfig(level=LOG_LEVEL)
@@ -65,7 +81,8 @@ logger = logging.getLogger(__name__)
 # websocket -> tenant_id
 clients = {}
 lock = asyncio.Lock()
-_counters = {'broadcast': 0, 'rejected_ws': 0, 'last_event': 0.0}
+_counters = {'broadcast': 0, 'rejected_ws': 0, 'last_event': 0.0,
+             'webhook_sent': 0, 'webhook_failed': 0, 'webhook_dropped': 0}
 
 # Живой ли AMQP-канал. Без этого heartbeat нечем отличить работу от простоя:
 # ниже он писал 'status': 'ok' безусловно, то есть сервис выглядел здоровым и
@@ -172,7 +189,10 @@ def get_contact_info(tenant_id, msisdn):
                 logger.debug(f'Не найден клиент {msisdn} у tenant {tenant_id}')
     except Exception as exc:
         logger.error(f'Ошибка при запросе информации о клиенте: {exc}')
-        return None
+        # False, а не None: None означает «номера нет в справочнике» и по ТЗ
+        # заводит лида. Возвращать его при сбое БД значило бы слать клиенту
+        # new_lead на каждый звонок, пока БД недоступна.
+        return False
 
     _cache_store(key, contact, now)
     return contact
@@ -180,6 +200,107 @@ def get_contact_info(tenant_id, msisdn):
 
 def get_default_client_info(msisdn):
     return {'msisdn': msisdn, 'client_id': 'Неизвестный номер', 'contracts': ()}
+
+
+# ------------------------------------------------------------------- webhook
+# Настройка читается с TTL, а не на каждое событие: таблица та же, что дергает
+# консоль, и на пике автодозвона это был бы запрос к БД на каждый звонок.
+_webhook_cache = {}
+_webhook_queue = None
+
+
+def _load_webhook_config(tenant_id):
+    """Синхронно. Вызывать только через asyncio.to_thread — иначе запрос встанет
+    в единственном event loop и задержит broadcast всем операторам."""
+    now = time.time()
+    cached = _webhook_cache.get(tenant_id)
+    if cached and cached[1] > now:
+        return cached[0]
+    cfg = None
+    try:
+        with db.connect() as conn:
+            row = conn.execute(
+                select(table_webhook.c.url, table_webhook.c.ev_start,
+                       table_webhook.c.ev_end, table_webhook.c.ev_missed,
+                       table_webhook.c.ev_lead)
+                .where(table_webhook.c.tenant_id == tenant_id)
+            ).fetchone()
+    except Exception as exc:
+        # Ошибку не кэшируем: иначе временный сбой БД выключил бы webhook
+        # на весь TTL молча.
+        logger.error(f'Не удалось прочитать настройку webhook {tenant_id}: {exc}')
+        return None
+    if row:
+        cfg = {'url': row[0] or '', 'ev_start': row[1], 'ev_end': row[2],
+               'ev_missed': row[3], 'ev_lead': row[4]}
+    if len(_webhook_cache) >= 1000:
+        _webhook_cache.pop(next(iter(_webhook_cache)), None)
+    _webhook_cache[tenant_id] = (cfg, now + WEBHOOK_CACHE_TTL)
+    return cfg
+
+
+def _post(url, payload):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload, default=str).encode('utf-8'),
+        headers={'Content-Type': 'application/json',
+                 'User-Agent': 'scc-app_new_call/1.0'},
+        method='POST')
+    with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT) as resp:
+        return resp.status
+
+
+async def _deliver(item):
+    tenant_id, event, payload = item
+    cfg = await asyncio.to_thread(_load_webhook_config, tenant_id)
+    if not cfg or not cfg['url']:
+        # ТЗ п.9.4: URL пустой -> НИ ОДНОГО POST, а не запрос в пустоту и не
+        # 404 в логах. Проверка до обращения к сети, поэтому счётчик sent
+        # остаётся честным.
+        return
+    if not cfg.get(WEBHOOK_FLAGS[event]):
+        return
+    url = cfg['url']
+    body = dict(payload, event=event, tenant_id=tenant_id)
+    for attempt in range(1, WEBHOOK_ATTEMPTS + 1):
+        try:
+            status = await asyncio.to_thread(_post, url, body)
+            if 200 <= status < 300:
+                _counters['webhook_sent'] += 1
+                logger.info(f'webhook {event} tenant={tenant_id} -> {status}')
+                return
+            logger.warning(f'webhook {event} tenant={tenant_id} вернул {status}')
+        except Exception as exc:
+            logger.warning(f'webhook {event} tenant={tenant_id}, '
+                           f'попытка {attempt}/{WEBHOOK_ATTEMPTS}: {exc}')
+        if attempt < WEBHOOK_ATTEMPTS:
+            await asyncio.sleep(WEBHOOK_BACKOFF ** attempt)
+    _counters['webhook_failed'] += 1
+    logger.error(f'webhook {event} tenant={tenant_id} не доставлен '
+                 f'после {WEBHOOK_ATTEMPTS} попыток')
+
+
+async def webhook_worker():
+    while True:
+        item = await _webhook_queue.get()
+        try:
+            await _deliver(item)
+        except Exception as exc:
+            logger.exception(f'webhook worker: {exc}')
+        finally:
+            _webhook_queue.task_done()
+
+
+def queue_webhook(tenant_id, event, payload):
+    """Ставит событие в очередь. Не блокирует и не бросает наружу: звонок не
+    должен зависеть от того, жив ли CRM-эндпоинт клиента."""
+    if _webhook_queue is None or event not in WEBHOOK_FLAGS:
+        return
+    try:
+        _webhook_queue.put_nowait((tenant_id, event, payload))
+    except asyncio.QueueFull:
+        _counters['webhook_dropped'] += 1
+        logger.error(f'очередь webhook переполнена — {event} '
+                     f'tenant={tenant_id} отброшен')
 
 
 # ------------------------------------------------------------------- rabbitmq
@@ -205,33 +326,66 @@ async def handle_incoming_message(message):
     try:
         logger.info(f'Received {message.body}')
         event = json.loads(message.body)
-        if event['event'] != 'DialBegin':
-            return
-
-        params = event['params']
+        kind = event.get('event')
+        params = event.get('params') or {}
         tenant_id = params.get('tenant_id')
         if not tenant_id:
-            logger.warning('DialBegin без tenant_id — никому не рассылаем')
+            # Без компании событие некому адресовать: ни broadcast, ни webhook.
+            logger.warning(f'{kind} без tenant_id — никому не рассылаем')
             return
 
         _counters['last_event'] = time.time()
-        caller = params['CallerIDNum']
-        contact = get_contact_info(tenant_id, caller)
-        if contact is None:
-            contact = get_default_client_info(caller)
-        contact['tenant_id'] = tenant_id
 
-        text = json.dumps(contact, default=str)
-        async with lock:
-            targets = [ws for ws, tid in clients.items() if tid == tenant_id]
-        for ws in targets:
-            try:
-                await ws.send(text)
-            except ConnectionClosed:
-                pass
-        if targets:
-            _counters['broadcast'] += 1
-        logger.info(f'broadcast tenant={tenant_id} клиентам={len(targets)}')
+        if kind == 'DialBegin':
+            caller = params.get('CallerIDNum')
+            contact = get_contact_info(tenant_id, caller)
+            # False = БД не ответила (не путать с None = номера нет).
+            lookup_failed = contact is False
+            is_new = contact is None
+            if contact is None or contact is False:
+                contact = get_default_client_info(caller)
+            contact['tenant_id'] = tenant_id
+
+            text = json.dumps(contact, default=str)
+            async with lock:
+                targets = [ws for ws, tid in clients.items() if tid == tenant_id]
+            for ws in targets:
+                try:
+                    await ws.send(text)
+                except ConnectionClosed:
+                    pass
+            if targets:
+                _counters['broadcast'] += 1
+            logger.info(f'broadcast tenant={tenant_id} клиентам={len(targets)}')
+
+            queue_webhook(tenant_id, 'call_start', {
+                'caller': caller,
+                'callee': (params.get('DialString') or '').replace('PJSIP/', ''),
+                'channel': params.get('Channel'),
+                'uniqueid': params.get('Uniqueid'),
+                'linkedid': params.get('Linkedid'),
+                'contact_type': 'lead' if is_new else 'contact',
+            })
+            if is_new and not lookup_failed:
+                queue_webhook(tenant_id, 'new_lead', {'caller': caller})
+
+        elif kind == 'CallEnd':
+            # Итог звонка собирает app_call и кладёт в обмен events: только там
+            # есть вся цепочка (start, запись, статус ответа).
+            status = params.get('call_status')
+            payload = {
+                'caller': params.get('caller'),
+                'callee': params.get('callee'),
+                'start': params.get('start'),
+                'end': params.get('end'),
+                'status': status,
+                'record_file': params.get('record_file'),
+                'uniqueid': params.get('uniqueid'),
+                'direction': params.get('direction'),
+            }
+            queue_webhook(tenant_id, 'call_end', payload)
+            if status == 'missed':
+                queue_webhook(tenant_id, 'missed', payload)
     except KeyError as exc:
         logger.error(f"KeyError occurred: {exc}. Event data: {message.body}")
     except json.JSONDecodeError as exc:
@@ -337,6 +491,11 @@ async def heartbeat():
             'clients': len(clients),
             'broadcast': _counters['broadcast'],
             'rejected_ws': _counters['rejected_ws'],
+            # Приёмка п.19 смотрит на доставленные POST-ы; dropped отличает
+            # «клиент не настроен» от «мы не смогли отправить».
+            'webhook_sent': _counters['webhook_sent'],
+            'webhook_failed': _counters['webhook_failed'],
+            'webhook_dropped': _counters['webhook_dropped'],
             'last_event': _counters['last_event'],
             'ts': time.time(),
         }
@@ -348,7 +507,9 @@ async def heartbeat():
 
 
 async def main():
-    await asyncio.gather(producer(), consummer(), heartbeat())
+    global _webhook_queue
+    _webhook_queue = asyncio.Queue(maxsize=WEBHOOK_QUEUE_MAX)
+    await asyncio.gather(producer(), consummer(), heartbeat(), webhook_worker())
 
 
 if __name__ == '__main__':

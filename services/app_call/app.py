@@ -122,7 +122,17 @@ def get_client_id(msisdn):
 
 _EMPTY_CALL = {'uniqueid': None, 'start': None, 'end': None, 'caller': None,
                'callee': None, 'caller_id': None, 'callee_id': None,
-               'call_status': None, 'tenant_id': None, 'record_file': None}
+               'call_status': None, 'tenant_id': None, 'record_file': None,
+               'direction': None}
+
+# Входящий звонок опознаётся по контексту — ровно так же, как это делает
+# app_ami, определяя tenant. Иначе Directions пришлось бы выводить из имени
+# канала, а оно меняется при переподключении.
+PSTN_CONTEXTS = {'from-pstn'}
+
+
+def direction_of(params):
+    return 'inbound' if params.get('Context') in PSTN_CONTEXTS else 'outbound'
 
 
 def load_call(key):
@@ -140,7 +150,8 @@ def merge_tenant(call, tenant_id):
     return call
 
 
-def dial_begin(key, caller, callee, start, call_status, tenant_id=None):
+def dial_begin(key, caller, callee, start, call_status, tenant_id=None,
+               direction=None):
     call = load_call(key)
     if caller:
         call['caller'] = caller
@@ -152,6 +163,8 @@ def dial_begin(key, caller, callee, start, call_status, tenant_id=None):
         call['start'] = start
     if call_status:
         call['call_status'] = call_status
+    if direction:
+        call['direction'] = direction
     merge_tenant(call, tenant_id)
     logger.info(f'DialBegin, key={key}, call: {call}')
     redis_set(key, call)
@@ -182,8 +195,15 @@ def hangup(key, end):
         # публикации) и для канала, по которому события не заводили запись.
         logger.info(f'HangUp: записи по ключу {key} нет — дубль ноги или уже опубликовано')
         return
-    if call.get('call_status') == 'ANSWER':
+    answered = call.get('call_status') == 'ANSWER'
+    if answered:
         call['end'] = end
+    elif call.get('direction') == 'inbound':
+        # Правка В: пропущенный — регистрируемая строка журнала, а не «задача».
+        # DialStatus (NOANSWER/BUSY/CANCEL) для исходящего сохранён: оператору
+        # важно, ПОЧЕМУ не дозвонились. Для входящего ТЗ п.9.2 требует ровно
+        # 'missed' — под этот фильтр и колонку в CSV.
+        call['call_status'] = 'missed'
     # start обязан быть: call_start — колонка партиционирования и NOT NULL,
     # без неё app_db уронит строку в calls_dlq вместо записи звонка.
     if not call.get('start'):
@@ -194,6 +214,19 @@ def hangup(key, end):
 
 
 def store_to_queue(call, **kwargs):
+    """Итог звонка уходит двумя дорогами, и это не дубль «на всякий случай».
+
+    1. Очередь calls -> app_db -> строка в calls. Это журнал.
+    2. Обмен events -> app_new_call -> исходящий webhook (ТЗ п.9.4). Клиенту
+       нужен вызов в его CRM в момент завершения звонка, а не строка в нашей БД;
+       app_db publish в events не делает, поэтому событие call_end/missed
+       существует только потому, что оно уходит отсюда.
+
+    Публикация во вторую дорогу не должна ронять первую: если CRM-приёмник
+    клиента лежит или RabbitMQ не примет fanout, звонок всё равно обязан
+    попасть в calls.
+    """
+    body = json.dumps(call)
     with pika.BlockingConnection(
             pika.ConnectionParameters(RABBIT_HOST, port=RABBIT_PORT,
                                       blocked_connection_timeout=5)) as connection:
@@ -201,7 +234,16 @@ def store_to_queue(call, **kwargs):
         channel.queue_declare(queue=RABBIT_CALLS_QUEUE)
         channel.basic_publish(exchange='',
                               routing_key=RABBIT_CALLS_QUEUE,
-                              body=json.dumps(call))
+                              body=body)
+        try:
+            channel.exchange_declare(exchange=RABBIT_EVENTS_EXCHANGE,
+                                     exchange_type='fanout')
+            channel.basic_publish(exchange=RABBIT_EVENTS_EXCHANGE,
+                                  routing_key='',
+                                  body=json.dumps({'event': 'CallEnd',
+                                                   'params': call}))
+        except Exception as exc:
+            logger.error(f'CallEnd не ушёл в events (webhook не придёт): {exc}')
 
 
 
@@ -225,7 +267,8 @@ def event_parse_and_route(body):
         if not tenant_id:
             logger.warning(f'DialBegin без tenant_id, '
                            f'Context={params.get("Context")}, key={key}')
-        dial_begin(key, caller, callee, start, call_status, tenant_id)
+        dial_begin(key, caller, callee, start, call_status, tenant_id,
+                   direction_of(params))
 
     elif event['event'] == 'DialEnd' and params.get('DialStatus') in [
             'CANCEL', 'BUSY', 'NOANSWER', 'ANSWER']:

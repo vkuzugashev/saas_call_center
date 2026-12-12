@@ -29,5 +29,18 @@ table_contacts = Table('tenant_contacts', metadata,
     Column('name', String(200), nullable=False),
     Column('phone', String(24), nullable=False),
     Column('email', String(200)),
-    Column('tags', String(255)))
+    Column('tags', String(255)),
+    # Правка А: карточка звонка показывает, лид это или клиент, — без этого
+    # оператор не отличит нового номера от постоянного клиента.
+    Column('contact_type', String(20)),
+    Column('source', String(10)))
+
+# Правка Г (ТЗ п.9.4): настройка исходящего webhook — одна строка на компанию.
+table_webhook = Table('tenant_webhook', metadata,
+    Column('tenant_id', String(32), primary_key=True),
+    Column('url', String(500)),
+    Column('ev_start', Integer),
+    Column('ev_end', Integer),
+    Column('ev_missed', Integer),
+    Column('ev_lead', Integer))
 

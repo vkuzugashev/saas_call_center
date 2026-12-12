@@ -62,6 +62,11 @@ table_contacts = Table('tenant_contacts', metadata,
     Column('phone', String(24), nullable=False),
     Column('email', String(200), nullable=True),
     Column('tags', String(255), nullable=True),
+    # ТЗ v3.0 Правка А. Авто-лид из звонка заводится с contact_type='lead' и
+    # source='auto' — иначе он неотличим от загруженного CSV (приёмка п.14).
+    Column('contact_type', String(20), nullable=True),
+    Column('owner_user_id', BigInteger, nullable=True),
+    Column('source', String(10), nullable=True),
     Column('created_at', DateTime, nullable=True),
     Column('updated_at', DateTime, nullable=True),
 )

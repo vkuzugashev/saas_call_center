@@ -77,6 +77,7 @@ def store_to_db(call):
         callee=call.get('callee'),
         caller_id=call.get('caller_id'),
         callee_id=call.get('callee_id'),
+        contact_id=call.get('contact_id'),
         call_start=_iso(call.get('start')),
         call_end=_iso(call.get('end')),
         call_status=call.get('call_status'),
@@ -100,22 +101,34 @@ def store_to_db(call):
 
 
 def store_contact_to_db(call):
-    """Контакт заводится в границах tenant-а (ТЗ п.9).
+    """Контакт заводится в границах tenant-а (ТЗ п.9) и возвращает его id.
 
     Дедупликация по (tenant_id, phone), а не по phone: один и тот же номер
     может звонить в пятьдесят компаний и это пять разных контактов.
+
+    Возвращает id контакта (существующего или только что созданного), чтобы
+    звонок был с ним связан: без contact_id журнал не знает, ЧЕЙ это звонок, и
+    экран «История клиента» собирается отдельным запросом по номеру.
+
+    Правка А: незнакомый номер, позвонивший сам, — это ЛИД, а не «контакт».
+    Отличать его от загруженного CSV нужно хотя бы для приёмки п.14.
     """
     phone = call.get('caller')
     tenant_id = call['tenant_id']
     if not phone:
-        return
+        return None
     try:
         with db.begin() as conn:
+            # Поиск оператора тоже обязан быть внутри tenant-а: без tenant_id в
+            # условии оператор компании «А» молча подавлял создание контакта для
+            # компании «Б», если у них совпадал номер.
             operator = conn.execute(
-                table_users.select().where(table_users.c.phone == phone)
+                table_users.select().where(
+                    table_users.c.phone == phone,
+                    table_users.c.tenant_id == tenant_id)
             ).fetchone()
             if operator:
-                return
+                return None
 
             existing = conn.execute(
                 table_contacts.select().where(
@@ -123,17 +136,23 @@ def store_contact_to_db(call):
                     table_contacts.c.phone == phone)
             ).fetchone()
             if existing:
-                return
+                return existing[0]
 
-            conn.execute(table_contacts.insert().values(
+            result = conn.execute(table_contacts.insert().values(
                 tenant_id=tenant_id,
                 phone=phone,
                 name='новый контакт',
+                contact_type='lead',
+                source='auto',
                 created_at=datetime.now(),
                 updated_at=datetime.now()))
-            logger.info(f'Contact stored, tenant={tenant_id}, phone={phone}')
+            contact_id = result.inserted_primary_key[0]
+            logger.info(f'Lead stored, tenant={tenant_id}, phone={phone}, '
+                        f'contact_id={contact_id}')
+            return contact_id
     except Exception as exc:
         logger.error(f'Contact fail store to db, {call}: {exc}')
+        return None
 
 
 # ---------------------------------------------------------------------- amqp
@@ -156,6 +175,11 @@ def callback(ch, method, properties, body):
         logger.error(f'Отклонено: в сообщении нет tenant_id, {body}')
         return
 
+    # Контакт заводится ДО записи звонка: contact_id — часть строки calls, а не
+    # последующая правка. Потерять звонок из-за того, что не создался контакт,
+    # хуже, чем потерять contact_id, поэтому store_contact_to_db не бросает.
+    call['contact_id'] = store_contact_to_db(call)
+
     if not store_to_db(call):
         # БД недоступна — переотправка в голову очереди устроила бы горячую
         # петлю, поэтому тело сохраняется в calls_dlq и отпускается.
@@ -167,7 +191,6 @@ def callback(ch, method, properties, body):
     ch.basic_ack(delivery_tag=method.delivery_tag)
     _counters['stored'] += 1
     _counters['last_ok'] = time.time()
-    store_contact_to_db(call)
 
 
 # ----------------------------------------------------------------- heartbeat
