@@ -87,6 +87,12 @@ CREATE TABLE tenants (
     max_trunks         INT          NOT NULL DEFAULT 1,
     monthly_call_limit INT          NOT NULL DEFAULT 100,
     email              VARCHAR(200) DEFAULT NULL,
+    -- Правка Е (ТЗ п.3/п.6.1): JWT выпускает app_signup, в БД лежит только
+    -- хэш. Показывается один раз при выпуске — поэтому восстановить токен
+    -- нельзя, можно только перевыпустить. Ротация = перезапись хэша, старый
+    -- JWT сразу перестаёт проходить проверку (приёмка п.20).
+    api_token_hash        CHAR(64)     DEFAULT NULL,   -- sha256 hex
+    api_token_created_at  DATETIME     DEFAULT NULL,
     created_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
                                      ON UPDATE CURRENT_TIMESTAMP,
@@ -168,6 +174,14 @@ CREATE TABLE tenant_inbound_config (
 
 -- ----------------------------------------------------------- tenant_contacts
 -- Справочник клиентов tenant-а (ТЗ п.9). Дедупликация по (tenant_id, phone).
+--
+-- Правка А: contact_type — ТЕГ в строке контакта, а не лид-сущность. Воронки,
+-- стадий, сделок и «преобразования лида» здесь нет и не будет (ТЗ п.13).
+--
+-- source: ТЗ п.9.1 перечисляет (csv/manual/webhook_out), но приёмка п.14 требует
+-- INSERT с source='auto' для авто-лида, а «webhook_out» в тексте больше не
+-- встречается ни разу (входящий webhook вычеркнут п.13). Взят набор
+-- csv/manual/auto: без 'auto' требование приёмки невыполнимо в принципе.
 CREATE TABLE tenant_contacts (
     id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     tenant_id  VARCHAR(32)     NOT NULL,
@@ -175,12 +189,42 @@ CREATE TABLE tenant_contacts (
     name       VARCHAR(200)    NOT NULL,
     email      VARCHAR(200)    DEFAULT NULL,
     tags       VARCHAR(255)    DEFAULT NULL,
+    contact_type ENUM('lead','contact','counterparty') NOT NULL DEFAULT 'contact',
+    -- Разрыв 2: «маршрутизация на ответственного». Одна колонка и один Goto в
+    -- диалплане, не задача и не воронка.
+    owner_user_id BIGINT UNSIGNED DEFAULT NULL,
+    source     ENUM('csv','manual','auto') NOT NULL DEFAULT 'manual',
     created_at DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP
                               ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
     UNIQUE KEY uq_tc_tenant_phone (tenant_id, phone),
-    KEY idx_tc_tenant_id (tenant_id)
+    KEY idx_tc_tenant_id (tenant_id),
+    -- Экран «Контакты» фильтрует по типу внутри компании; без этого индекса
+    -- выгрузка 50 компаний x 10 000 контактов сканирует всё (ТЗ п.5.3).
+    KEY idx_tc_tenant_type (tenant_id, contact_type),
+    KEY idx_tc_owner (tenant_id, owner_user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ------------------------------------------------------------- tenant_webhook
+-- Исходящий webhook (Правка Г, ТЗ п.9.4): ОДИН на компанию, URL + четыре
+-- галочки событий. Настрока живёт отдельно от tenants, чтобы не раздувать
+-- таблицу, которую читает каждый звонок.
+--
+-- url = '' означает «отключено»: ни одного POST, не 404 в логах (ТЗ п.9.4).
+-- Счётчики отправленных/упавших запросов — в heartbeat app_new_call, не здесь:
+-- это состояние процесса, а не настройка клиента.
+CREATE TABLE tenant_webhook (
+    tenant_id   VARCHAR(32)  NOT NULL,
+    url         VARCHAR(500) NOT NULL DEFAULT '',
+    ev_start    TINYINT(1)   NOT NULL DEFAULT 1,   -- начало звонка
+    ev_end      TINYINT(1)   NOT NULL DEFAULT 1,   -- конец звонка
+    ev_missed   TINYINT(1)   NOT NULL DEFAULT 1,   -- пропущенный
+    ev_lead     TINYINT(1)   NOT NULL DEFAULT 1,   -- новый лид
+    created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+                             ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ------------------------------------------------------- call_transcriptions
