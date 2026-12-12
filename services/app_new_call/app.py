@@ -67,6 +67,13 @@ clients = {}
 lock = asyncio.Lock()
 _counters = {'broadcast': 0, 'rejected_ws': 0, 'last_event': 0.0}
 
+# Живой ли AMQP-канал. Без этого heartbeat нечем отличить работу от простоя:
+# ниже он писал 'status': 'ok' безусловно, то есть сервис выглядел здоровым и
+# когда RabbitMQ лежал, и когда WS_AUTH_SECRET пуст (тогда он отклоняет вообще
+# все подключения). Ровно тот же класс дефекта, что и в app_call.
+_state = {'amqp_connected': False}
+_channel = None
+
 
 # ---------------------------------------------------------------------- токен
 def sign_token(tenant_id, ttl=WS_TOKEN_TTL):
@@ -109,6 +116,24 @@ def request_path(ws):
 _contact_cache = {}
 
 
+def _cache_store(key, value, now):
+    """Заносит запись, вытесняя устаревшие, а не весь кэш целиком.
+
+    Прежний `_contact_cache.clear()` при переполнении выбрасывал ВСЕ записи:
+    на пике (номера из автодозвона, больше CONTACT_CACHE_MAX за TTL) кэш
+    схлопывался в ноль и следующий же звонок шёл в БД. Эффект — пила: серия
+    попаданий, обвал, снова серия. Вытеснение по порядку вставки (dict её
+    держит) убирает и обвал, и нечестность относительно TTL.
+    """
+    if len(_contact_cache) >= CONTACT_CACHE_MAX:
+        expired = [k for k, (_, exp) in _contact_cache.items() if exp <= now]
+        for k in expired:
+            _contact_cache.pop(k, None)
+        while len(_contact_cache) >= CONTACT_CACHE_MAX:
+            _contact_cache.pop(next(iter(_contact_cache)), None)
+    _contact_cache[key] = (value, now + CONTACT_CACHE_TTL)
+
+
 def get_contact_info(tenant_id, msisdn):
     """Контакт ищется СТРОГО внутри tenant-а.
 
@@ -149,9 +174,7 @@ def get_contact_info(tenant_id, msisdn):
         logger.error(f'Ошибка при запросе информации о клиенте: {exc}')
         return None
 
-    if len(_contact_cache) >= CONTACT_CACHE_MAX:
-        _contact_cache.clear()
-    _contact_cache[key] = (contact, now + CONTACT_CACHE_TTL)
+    _cache_store(key, contact, now)
     return contact
 
 
@@ -160,6 +183,24 @@ def get_default_client_info(msisdn):
 
 
 # ------------------------------------------------------------------- rabbitmq
+async def _ack(message):
+    """Подтверждает сообщение независимо от результата обработки.
+
+    Было `no_ack=True`: RabbitMQ считает доставленным всё, что ушло в сокет,
+    поэтому падение процесса между доставкой и обработкой теряло карточку без
+    следа. Но и nack здесь хуже ack: карточка входящего звонка неактуальна через
+    секунды, повторная доставка после ребинда подняла бы фантом уже завершившегося
+    звонка, а битое сообщение зациклило бы канал. Поэтому всегда ack, а потеря
+    видна по логу и счётчикам heartbeat, а не лечится переотправкой.
+    """
+    if _channel is None:
+        return
+    try:
+        await _channel.basic_ack(message.delivery_tag)
+    except Exception as exc:
+        logger.error(f'Не удалось подтвердить сообщение: {exc}')
+
+
 async def handle_incoming_message(message):
     try:
         logger.info(f'Received {message.body}')
@@ -197,9 +238,12 @@ async def handle_incoming_message(message):
         logger.error(f'JSON decoding error: {exc}. Message body: {message.body}')
     except Exception as exc:
         logger.exception(f'Unhandled exception: {exc}')
+    finally:
+        await _ack(message)
 
 
 async def consummer():
+    global _channel
     logger.debug('Start consuming')
     connection = None
     while True:
@@ -214,7 +258,12 @@ async def consummer():
                 await channel.queue_bind(exchange=RABBIT_EVENTS_EXCHANGE,
                                          queue=declare_ok.queue)
                 await channel.basic_consume(declare_ok.queue,
-                                            handle_incoming_message, no_ack=True)
+                                            handle_incoming_message,
+                                            no_ack=False)
+                # _channel присваивается только после успешной подписки: ack из
+                # мёртвого канала всё равно упал бы, а врать о подключении — нет.
+                _channel = channel
+                _state['amqp_connected'] = True
                 logger.info('Ожидание сообщений.')
             else:
                 await asyncio.sleep(10)
@@ -222,6 +271,8 @@ async def consummer():
             logger.error(f'Ошибка AMQP-потребителя: {AMQP_URL}, {exc}')
             await asyncio.sleep(10)
             connection = None
+            _channel = None
+            _state['amqp_connected'] = False
 
 
 # ----------------------------------------------------------------- websocket
@@ -272,9 +323,17 @@ async def heartbeat():
     client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT)
     while True:
         # Сокетов ноль — это не авария (ночью их и не должно быть).
-        # degraded = AMQP-канал жив, но события не приходят, либо Redis лег.
+        # degraded = канал AMQP лёг, либо секрет не задан и сервис отклоняет
+        # вообще все подключения (молча, счётчик rejected_ws растёт).
+        reasons = []
+        if not _state['amqp_connected']:
+            reasons.append('amqp_down')
+        if not WS_AUTH_SECRET:
+            reasons.append('no_ws_secret')
         payload = {
-            'status': 'ok',
+            'status': 'degraded' if reasons else 'ok',
+            'degraded_reason': ','.join(reasons),
+            'amqp_connected': _state['amqp_connected'],
             'clients': len(clients),
             'broadcast': _counters['broadcast'],
             'rejected_ws': _counters['rejected_ws'],
