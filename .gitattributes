@@ -1,0 +1,14 @@
+# Shell-скрипты обязаны быть с LF. На Windows core.autocrlf выкладывает рабочий
+# файл с CRLF, и bash ломается молча: `\` в конце строки экранирует CR, а не
+# перенос, поэтому `cmd \` + `| filter` даёт «syntax error near unexpected
+# token `|`». scripts/acceptance.sh был именно в таком состоянии (i/lf, w/crlf)
+# и не запускался вовсе.
+*.sh text eol=lf
+
+# Логи и дампы не должны светить в diff переводами строк.
+*.log text eol=lf
+*.sql text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.conf text eol=lf
+Makefile text eol=lf

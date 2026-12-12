@@ -13,14 +13,21 @@
 #     стартует быстрее, чем поднимается MariaDB; без start_period контейнер
 #     успевает стать unhealthy и перезапуститься ещё до первой попытки.
 #
-# Healthcheck python-сервиса проверяет НЕ «процесс жив», а наличие его
-# heartbeat-ключа в Redis. Ключ живёт 30 сек и пишет сам сервис, когда у него
-# working connection. Значит unhealthy = процесс жив, но бесполезен — ровно
+# Healthcheck python-сервиса проверяет НЕ «процесс жив», а то, что сервис сам
+# сообщает о своей работе: поле status в ключе scc:health:<сервис> (TTL 30 сек).
+# Наличие ключа ничего не доказывает — пишет его фоновый поток, который жив и
+# при отвалившемся AMI. Значит unhealthy = процесс жив, но бесполезен — ровно
 # тот случай, ради которого существовал app_pm.
 
 x-heartbeat: &heartbeat
-  # $SERVICE_NAME подставляется из environment каждого сервиса.
-  # Нет ключа в Redis -> python выходит с кодом 1 -> unhealthy.
+  # $SERVICE_NAME подставляется из environment каждого сервиса, поэтому шаблон
+  # один на все сервисы: раньше имя было вписано в строку семь раз, и опечатка
+  # в любой из них молча проверяла бы чужой ключ.
+  # Проверяется ЗНАЧЕНИЕ поля status, а не факт наличия ключа: heartbeat пишет
+  # фоновый поток, который жив и при отвалившемся AMI. 'disabled' засчитывается
+  # как здоровый состояние (нет ключей YOS/LLM), 'degraded' и 'down' — нет.
+  # Невалидный JSON или отсутствующий ключ -> python выходит с кодом 1.
+  test: ["CMD-SHELL", "python -c \"import os,redis,json;v=redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:'+os.environ['SERVICE_NAME']);exit(0 if (json.loads(v) if v else {}).get('status') in ('ok','disabled') else 1)\""]
   interval: 30s
   timeout: 10s
   retries: 3
@@ -198,7 +205,6 @@ services:
     restart: unless-stopped
     healthcheck:
       <<: *heartbeat
-      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_ami') else 1)\""]
 
   # === События каналов -> очередь calls ===
   app_call:
@@ -218,7 +224,6 @@ services:
     restart: unless-stopped
     healthcheck:
       <<: *heartbeat
-      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_call') else 1)\""]
 
   # === calls -> MariaDB ===
   app_db:
@@ -240,7 +245,6 @@ services:
     restart: unless-stopped
     healthcheck:
       <<: *heartbeat
-      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_db') else 1)\""]
 
   # === Всплывающая карточка (WebSocket) ===
   app_new_call:
@@ -264,7 +268,6 @@ services:
     restart: unless-stopped
     healthcheck:
       <<: *heartbeat
-      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_new_call') else 1)\""]
 
   # === Отправка записи в SPEECH ===
   app_snd_trns:
@@ -288,7 +291,6 @@ services:
     restart: unless-stopped
     healthcheck:
       <<: *heartbeat
-      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_snd_trns') else 1)\""]
 
   # === Получение транскрибации из SPEECH ===
   app_rcv_trns:
@@ -308,7 +310,6 @@ services:
     restart: unless-stopped
     healthcheck:
       <<: *heartbeat
-      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_rcv_trns') else 1)\""]
 
   # === Суммаризация разговора (ТЗ п.8: отдельный воркер, не функция консоли) ===
   app_summary:
@@ -328,9 +329,6 @@ services:
     restart: unless-stopped
     healthcheck:
       <<: *heartbeat
-      # Проверяется heartbeat, а не «процесс жив»: при пустом LLM_API_KEY
-      # процесс работает, но саммари не делает — это degraded, не ok.
-      test: ["CMD-SHELL", "python -c \"import os,redis;exit(0 if redis.Redis(host=os.environ.get('REDIS_HOST','redis')).get('scc:health:app_summary') else 1)\""]
 
   # === Самостоятельная регистрация компании (ТЗ п.6.1) ===
   app_signup:

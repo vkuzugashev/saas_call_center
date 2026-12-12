@@ -74,7 +74,13 @@ logger = logging.getLogger(__name__)
 # приходит раньше всех и даёт Context для каналов, которые вообще не доходят до
 # Dial (входящий в несуществующий экстеншен). Без него такие звонки остаются
 # без tenant_id.
-EVENT_WHITELIST = ['Newchannel', 'DialBegin', 'DialEnd', 'Hangup', 'VarSet']
+# Reload — не для журнала звонков, а для приёмки п.12: единственный достоверный
+# способ узнать, что Asterisk перезагрузил конфигурацию. CLI «core show reloads»
+# в Asterisk 22 отсутствует, а в лог такие строки не пишут (logger.conf берёт
+# только notice,warning,error, reload — это verbose). Событие публикуется в
+# events как обычное, app_call и app_new_call его игнорируют по имени.
+EVENT_WHITELIST = ['Newchannel', 'DialBegin', 'DialEnd', 'Hangup', 'VarSet',
+                   'Reload']
 
 # PJSIP/akme-2001-00000009 -> akme-2001. Хвост после последнего дефиса —
 # uniqueid канала, он меняется при переподключении; имя endpoint-а — нет.
@@ -84,7 +90,7 @@ _CHANNEL_EP = re.compile(r'^PJSIP/(?P<ep>.+?)(?:-[0-9a-f]{6,8})?$')
 # дал бы звонок, опознанный по устаревшей карте DID при свежей карте номеров.
 _maps = {'ctx': {}, 'did': {}, 'ep': {}, 'expires_at': 0.0}
 _map_lock = threading.Lock()
-_counters = {'resolved': 0, 'unresolved': 0, 'refreshes': 0}
+_counters = {'resolved': 0, 'unresolved': 0, 'refreshes': 0, 'reload': 0}
 _state = {'ami_connected': False, 'rabbit_connected': False, 'last_event': 0.0}
 
 
@@ -224,6 +230,15 @@ def publish_event(event):
 
 def event_listener(event, **kwargs):
     _state['last_event'] = time.time()
+    # Счётчик reload — единственный достоверный источник для пункта 12 приёмки.
+    # Раньше там был `asterisk -rx 'core show reloads'`, которого в Asterisk 22
+    # не существует: вывод пустой, before = after = 0, пункт проходил всегда.
+    # Grep по логу тоже не годится: logger.conf пишет только
+    # notice,warning,error, а строки «Reloading ... succeeded» идут в verbose,
+    # то есть в messages.log их нет в принципе.
+    if event.name == 'Reload':
+        _counters['reload'] += 1
+        logger.warning(f'Asterisk сделал reload (# {_counters["reload"]}) — см. ТЗ п.11.12')
     logger.info(f'Принято событие: {event.name}, параметры: {event.keys}')
     try:
         publish_event(event)
@@ -248,6 +263,8 @@ def _heartbeat_loop():
             'tenant_resolved': _counters['resolved'],
             'tenant_unresolved': _counters['unresolved'],
             'map_refreshes': _counters['refreshes'],
+            # Приёмка п.12 читает именно это число до и после операций клиента.
+            'reloads': _counters['reload'],
             'ts': time.time(),
         }
         try:

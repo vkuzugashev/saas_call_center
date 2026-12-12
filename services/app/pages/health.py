@@ -124,9 +124,18 @@ def build_status():
                               'detail': 'нет heartbeat дольше TTL'}
             continue
         try:
-            services[name] = json.loads(raw)
+            hb = json.loads(raw)
         except ValueError:
-            services[name] = {'status': 'degraded', 'detail': 'битый heartbeat'}
+            hb = None
+        # Проверка на месте, а не «починим всех писателей»: heartbeat пишет 9
+        # независимых сервисов, и один payload без 'status' ронял весь /health
+        # в KeyError -> HTTP 500. Мониторинг не имеет права падать из-за
+        # соседнего сервиса — это ровно то, для чего его и делают.
+        if not isinstance(hb, dict) or 'status' not in hb:
+            services[name] = {'status': 'degraded',
+                              'detail': f'heartbeat без поля status: {raw!r}'}
+            continue
+        services[name] = hb
 
     services['redis'] = ({'status': 'ok'} if redis_up
                          else {'status': 'degraded', 'detail': 'ping не прошёл'})
@@ -141,8 +150,12 @@ def build_status():
         services['asterisk'] = {'status': 'degraded',
                                 'detail': f'HTTP {ASTERISK_HTTP_PORT} не отвечает — записи не отдаются'}
 
-    statuses = {s['status'] for s in services.values()}
-    overall = 'ok' if statuses == {'ok'} else 'degraded'
+    # 'disabled' — намеренно выключенная опция (нет ключей YOS/LLM), а не
+    # поломка. Без этого разделения /health на dev-среде никогда не бывает 'ok',
+    # и пункт 10 приёмки («kill app_ami -> degraded/down») теряет смысл:
+    # статус degraded там уже и так у всего.
+    alarming = {s['status'] for s in services.values()} - {'ok', 'disabled'}
+    overall = 'ok' if not alarming else 'degraded'
     return {'status': overall, 'services': services}
 
 

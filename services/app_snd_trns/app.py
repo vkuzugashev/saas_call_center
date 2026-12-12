@@ -234,9 +234,18 @@ def heartbeat():
     import redis as redis_lib
     client = redis_lib.Redis(host=REDIS_HOST, port=REDIS_PORT)
     while True:
-        # 'degraded' = процесс жив, но транскрибацию вести не на что
-        # (не задан бакет/ключи) либо БД недоступна.
-        status = 'ok' if (TRANSCRIPTION_ENABLED and connection is not None) else 'degraded'
+        # Три состояния, а не два. 'degraded' = сломано то, что должно работать
+        # (легла БД); 'disabled' = функция намеренно выключена отсутствием
+        # конфигурации (ключи YOS не заведены). Прежнее сведение их в одно
+        # делало /health вечно 'degraded' на любой dev-среде без внешних
+        # сервисов, и отличить настоящую поломку от «просто не включено»
+        # было нельзя — а пункт 10 приёмки читает именно /health.
+        if not TRANSCRIPTION_ENABLED:
+            status = 'disabled'
+        elif connection is None:
+            status = 'degraded'
+        else:
+            status = 'ok'
         try:
             client.set(HEALTH_KEY, json.dumps({
                 'status': status,

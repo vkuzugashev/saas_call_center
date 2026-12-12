@@ -37,6 +37,15 @@ ADD conf/queues.conf /etc/asterisk/queues.conf
 # хосте рядом с compose и монтируется томом; `make env` создаёт его из
 # .example и просит подставить пароль. Без файла Asterisk стартует, но realtime
 # не работает вовсе — поэтому compose требует его через healthcheck (odbc show).
+#
+# Удаление ниже — не косметика. Если базовый образ когда-либо собирали поверх
+# старого славного образа (в нашей среде `services-asterisk:latest` от марта
+# содержит /etc/odbc.ini с User=root, Password=panama — проверено через
+# `docker run --rm --entrypoint cat`), секрет переезжает в новый образ молча, а
+# монтирование тома перекрывает его только если том реально примонтировался.
+# Иначе res_odbc тихо уходит в старый пароль. На чистом base-образе файла нет,
+# поэтому команда — no-op, и она фиксирует инвариант «в образе пароля нет».
+RUN rm -f /etc/odbc.ini
 ADD etc/odbcinst.ini /etc/odbcinst.ini
 ADD etc/odbc.ini.example /usr/share/asterisk/odbc.ini.example
 

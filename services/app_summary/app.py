@@ -262,11 +262,14 @@ def bump_attempt(call_id):
 def heartbeat():
     client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT)
     while True:
-        # 'degraded' = процесс жив, но суммаризация физически невозможна:
-        # нет ключа LLM или легла БД. Ровно то, чего app_pm не видел.
-        status = 'ok'
-        if _counters['db_down'] or _counters['llm_down'] or not SUMMARY_ENABLED:
+        # См. app_snd_trns: 'disabled' (опция выключена конфигурацией) и
+        # 'degraded' (опция должна работать, но не может) — разные состояния.
+        if not SUMMARY_ENABLED:
+            status = 'disabled'
+        elif _counters['db_down'] or _counters['llm_down']:
             status = 'degraded'
+        else:
+            status = 'ok'
         try:
             client.set(HEALTH_KEY, json.dumps({
                 'status': status,

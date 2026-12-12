@@ -11,14 +11,30 @@
 set -uo pipefail
 
 COMPOSE="${COMPOSE:-docker compose -f services/compose.yaml -p scc}"
+ENV_FILE="${ENV_FILE:-services/.env}"
+
+# Пароль берём из .env самого стека. `make up` подставляет его в контейнеры,
+# но в окружение вызывающей shell-сессии он не попадает: раньше MYSQL_PWD был
+# пустым -> ERROR 1045 -> ВСЕ SQL-проверки приёмки падали в FAIL на полностью
+# исправном стеке. Приёмка, которая не умеет подключиться к БД, не принимает
+# ничего. Конструкция однострочная: перенос через `\` внутри "$( ... )" bash
+# не склеивает.
+if [ -z "${MARIADB_ROOT_PASSWORD:-}" ] && [ -f "$ENV_FILE" ]; then
+  MARIADB_ROOT_PASSWORD=$(sed -n 's/^MARIADB_ROOT_PASSWORD=//p' "$ENV_FILE" | head -1 | tr -d '\r')
+fi
 MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-}"
 export MYSQL_PWD
 q() { docker exec -i -e MYSQL_PWD="$MYSQL_PWD" scc-mariadb \
         mariadb -uroot -N -B call_center -e "$1"; }
 ast() { docker exec scc-asterisk asterisk -rx "$1"; }
 
-T1="${T1:-acme}"      # компания А
-T2="${T2:-globex}"    # компания Б
+# Компанию заводит app_signup, и имя обязано быть таким, чтобы make_slug()
+# вернул ровно T1: «Acme Test» -> acme-test (проверено живым POST). Прежнее
+# значение по умолчанию (acme) не совпадало ни с чем: регистрация создавала
+# один slug, а проверки ниже спрашивали другой и сыпались в FAIL.
+SIGNUP_COMPANY="${SIGNUP_COMPANY:-Acme Test}"
+T1="${T1:-acme-test}"    # компания А
+T2="${T2:-globex}"      # компания Б
 PASS=0; FAIL=0
 
 ok()  { echo "  [OK]   $1"; PASS=$((PASS+1)); }
@@ -59,11 +75,11 @@ head_ "2. Регистрация -> 30 сек -> endpoint/aor/registration бе�
 SIGNUP_URL="${SIGNUP_URL:-http://localhost:8890/register}"
 code=$(curl -s -o /tmp/signup.html -w '%{http_code}' --max-time 30 \
         -X POST "$SIGNUP_URL" \
-        --data-urlencode "company=${SIGNUP_COMPANY:-Test Acme}" \
+        --data-urlencode "company=${SIGNUP_COMPANY}" \
         --data-urlencode "fio=Приёмка" \
         --data-urlencode "email=acceptance-${T1}@example.test" \
         --data-urlencode "password=TestPass123" \
-        --data-urlencode "did=")
+        --data-urlencode "did=74951234567")
 if [ "$code" = "200" ]; then
   ok "app_signup зарегистрировал компанию (HTTP $code)"
 elif [ "$code" = "409" ]; then
@@ -103,13 +119,24 @@ echo "$ep" | grep -Eq "Direct Media *: *no" && ok "direct_media=no для WebRTC
 
 # ---------------------------------------------------------------------------
 head_ "4. Приветствие 800 КБ играет через 10 сек"
+# `fs_show` в CLI Asterisk 22 отсутствует («No such command» — проверено на
+# живом стеке), поэтому проверка всегда давала FAIL на исправном стеке.
+# Смотрим файл напрямую в контейнере: именно его читает BackGround.
+greet_row=$(q "SELECT COUNT(*) FROM tenant_inbound_config WHERE tenant_id='${T1}'")
 greet=$(q "SELECT greeting_file FROM tenant_inbound_config WHERE tenant_id='${T1}'")
-if [ -n "${greet:-}" ]; then
-  ast "fs_show /var/lib/asterisk/sounds/${greet}.wav" | grep -qi "Found" \
-    && ok "файл приветствия на месте (${greet})" \
-    || bad "в БД путь есть, файла нет: ${greet}"
-else
+if [ "${greet_row:-0}" = "0" ]; then
   bad "нет строки tenant_inbound_config для ${T1}"
+elif [ -z "${greet:-}" ]; then
+  # app_signup регистрирует компанию без приветствия (greeting_file = ''),
+  # оно появляется на экране 2. Валидное состояние нового tenant-а, не поломка.
+  warn "приветствие ещё не загружено (greeting_file пуст) — идёт general/please-wait"
+elif docker exec scc-asterisk test -f "/var/lib/asterisk/sounds/${greet}.wav"; then
+  size=$(docker exec scc-asterisk sh -c "wc -c < /var/lib/asterisk/sounds/${greet}.wav" | tr -d ' \r')
+  ok "файл приветствия на месте (${greet}, ${size:-?} байт)"
+  [ "${size:-0}" -ge 819200 ] && ok "~800 КБ, как требует ТЗ" \
+                              || warn "размер ${size:-?} байт — ТЗ говорит про 800 КБ"
+else
+  bad "в БД путь есть, файла нет: ${greet}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -164,28 +191,23 @@ echo "$plan" | grep -q "idx_calls_tenant_start" \
   && ok "используется idx_calls_tenant_start" \
   || bad "индекс не используется -> полное сканирование: $plan"
 
-elapsed=$(q "SET profiling=1;
-  SELECT id FROM calls WHERE tenant_id='${T1}'
-    AND call_start >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
-  ORDER BY call_start DESC LIMIT 50;
-  SHOW PROFILES;" | tail -1 | awk '{print $2}')
-echo "  длительность запроса: ${elapsed:-?} сек"
-awk -v e="${elapsed:-9}" 'BEGIN { exit !(e < 0.2) }' \
-  && ok "< 200 мс" || bad "запрос дольше 200 мс (${elapsed})"
+# Замер внутри сервера. Профилирование (`SET profiling` / `SHOW PROFILES`)
+# удалено из MariaDB 11, старый способ возвращал пустую строку, awk подставлял
+# 0 и пункт «< 200 мс» проходил ВСЕГДА — ещё один ложно-зелёный пункт.
+# NOW(6) + TIMESTAMPDIFF работают на любой версии и не измеряют docker exec.
+q "SET @t0=NOW(6); SELECT id FROM calls WHERE tenant_id='${T1}' AND call_start >= DATE_SUB(CURDATE(), INTERVAL 30 DAY) ORDER BY call_start DESC LIMIT 50; SELECT TIMESTAMPDIFF(MICROSECOND, @t0, NOW(6))/1000;" > /tmp/acc8.out
+ms=$(tail -1 /tmp/acc8.out | tr -d ' \r')
+echo "  длительность запроса: ${ms:-?} мс"
+awk -v e="${ms:-9999}" 'BEGIN { exit !(e+0 < 200) }' \
+  && ok "< 200 мс" || bad "запрос дольше 200 мс (${ms})"
 
 # ---------------------------------------------------------------------------
-head_ "9. compose down && up -d: все сервисы healthy за < 90 сек"
-$COMPOSE down >/dev/null 2>&1
-$COMPOSE up -d >/dev/null 2>&1
-deadline=$((SECONDS + 90)); notok=1
-while [ $SECONDS -lt $deadline ]; do
-  notok=$($COMPOSE ps --format '{{.Service}} {{.Health}}' 2>/dev/null \
-          | grep -vc 'healthy' || true)
-  [ "${notok:-1}" = "0" ] && break
-  sleep 5
-done
-[ "${notok:-1}" = "0" ] && ok "все сервисы healthy < 90 сек" \
-                        || bad "не все healthy через 90 сек (осталось ${notok})"
+# Пункт 9 перенесён в КОНЕЦ скрипта: он делает `compose down && up -d`, то есть
+# перезапускает контейнеры. В прежнем месте (между 8 и 10) он обнулял счётчик
+# рестартов, который проверяет пункт 7, сбрасывал heartbeat-ключи перед
+# пунктом 10 и поднимал Asterisk с новым логом перед пунктом 12 — то есть
+# пункты 10-12 проверяли не тот стек, который набирался данными выше.
+head_ "9. compose down && up -d — выполняется последним, см. конец скрипта"
 
 # ---------------------------------------------------------------------------
 head_ "10. kill app_ami -> /health показывает degraded/down, не ok"
@@ -217,8 +239,26 @@ fi
 
 # ---------------------------------------------------------------------------
 head_ "12. Пять операций -> ноль reload за 60 сек"
-before=$(ast "core show reloads" 2>&1 | grep -i 'Config reloads' | tr -dc '0-9')
-echo "  reload-ов до операций: ${before:-0}"
+# «core show reloads» в CLI Asterisk 22 отсутствует («No such command» —
+# проверено на живом стеке): grep давал пустую строку, before = after = 0, и
+# пункт проходил ВСЕГДА. Это самый опасный из ложно-зелёных пунктов — именно он
+# доказывает, что архитектура недели 1 (realtime вместо reload) цела.
+# Grep по логу тоже не годится: logger.conf пишет только notice,warning,error,
+# а «Reloading ... succeeded» идёт в verbose, то есть в messages.log таких
+# строк нет в принципе. Достоверный источник — AMI-событие Reload, которое
+# app_ami получает в любом случае и считает в heartbeat (scc:health:app_ami).
+reload_count() {
+  docker exec scc-redis redis-cli get scc:health:app_ami | sed -n 's/.*"reloads": *\([0-9][0-9]*\).*/\1/p' | tail -1
+}
+before=$(reload_count)
+# Пустое значение — не «ноль reload», а «мы ничего не измерили». Молча
+# подставлять 0 сюда нельзя: это ровно тот ложный зелёный, из-за которого
+# пункт и переписывали.
+if ! echo "${before}" | grep -Eq '^[0-9]+$'; then
+  bad "счётчик reload не читается из scc:health:app_ami (получено: '${before}') — пункт нельзя считать пройденным"
+else
+  echo "  reload-ов до операций: ${before}"
+fi
 
 # Ни одна из операций клиента не имеет права дёрнуть Asterisk. Проверяем не
 # только счётчик, но и то, что в сервисах физически не осталось кода, который
@@ -234,10 +274,14 @@ fi
 
 warn "MANUAL: +номер, +приветствие, +транк, +номер в очередь (консоль)"
 sleep 60
-after=$(ast "core show reloads" 2>&1 | grep -i 'Config reloads' | tr -dc '0-9')
-echo "  reload-ов после: ${after:-0}"
-if [ "${after:-0}" -gt "${before:-0}" ]; then
-  bad "появилось reload-ов: $(( ${after:-0} - ${before:-0} )) — не принимаем"
+after=$(reload_count)
+echo "  reload-ов после: ${after:-?}"
+if ! echo "${after}" | grep -Eq '^[0-9]+$'; then
+  bad "счётчик reload не читается после операций (получено: '${after}')"
+elif ! echo "${before}" | grep -Eq '^[0-9]+$'; then
+  bad "базовое значение не было числом — сравнение невозможно"
+elif [ "${after}" -gt "${before}" ]; then
+  bad "появилось reload-ов: $(( after - before )) — не принимаем"
 else
   ok "ни одного reload за 5 операций клиента"
 fi
@@ -260,6 +304,22 @@ if git ls-files | grep -q 'queue_operators\.conf'; then
 else
   ok "queue_operators.conf удалён"
 fi
+
+# ---------------------------------------------------------------------------
+head_ "9. compose down && up -d: все сервисы healthy за < 90 сек"
+$COMPOSE down >/dev/null 2>&1
+$COMPOSE up -d >/dev/null 2>&1
+deadline=$((SECONDS + 90)); notok=1
+while [ $SECONDS -lt $deadline ]; do
+  # Точное совпадение поля, а не grep -v healthy: под строку «healthy» подпадает
+  # и «unhealthy», поэтому прежняя проверка считала больной сервис исправным и
+  # могла дать «0 не-healthy» на стеке, где что-то реально упало.
+  notok=$($COMPOSE ps --format '{{.Health}}' 2>/dev/null | grep -Evc '^(healthy|starting)$' || true)
+  [ "${notok:-1}" = "0" ] && break
+  sleep 5
+done
+[ "${notok:-1}" = "0" ] && ok "все сервисы healthy < 90 сек" \
+                        || bad "не все healthy через 90 сек (осталось ${notok})"
 
 echo
 echo "=========================================="

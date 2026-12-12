@@ -51,8 +51,16 @@ test-ami: ## жив ли AMI-канал (главный признак, что a
 db-shell: ## консоль MariaDB
 	docker exec -it scc-mariadb mariadb -uroot -p$$MARIADB_ROOT_PASSWORD call_center
 
-reload-check: ## приёмка ТЗ п.11: ни одного reload за время работы
-	docker exec scc-asterisk asterisk -rx "core show reloads"
+# «core show reloads» в CLI Asterisk 22 НЕ СУЩЕСТВУЕТ («No such command»,
+# проверено живым CLI). Прежняя цель поэтому всегда печатала ошибку и ничего не
+# показывала. Достоверный источник — AMI-событие Reload: его ловит app_ami,
+# считает и публикует в heartbeat. Grep по логу не годится: logger.conf пишет
+# только notice,warning,error, а строки «Reloading ... succeeded» идут в verbose.
+# Тот же счётчик читает scripts/acceptance.sh, пункт 12.
+reload-check: ## приёмка ТЗ п.12: сколько reload случилось за время работы
+	@echo "scc:health:app_ami (поле reloads — число reload с момента старта):"
+	@docker exec scc-redis redis-cli get scc:health:app_ami || \
+	 echo 'heartbeat app_ami не найден — сервис не пишет статус'
 
 check-schema: ## модели app_client против схемы initdb (без Docker, локально)
 	python scripts/check_schema.py
