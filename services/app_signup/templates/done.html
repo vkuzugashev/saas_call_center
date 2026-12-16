@@ -54,6 +54,18 @@
             <dd class="col-sm-8"><code>{{ wss_url }}</code></dd>
           </dl>
 
+          {% if details.api_token %}
+          <div class="alert alert-info">
+            <p class="mb-2"><strong>API-токен.</strong> Показывается один раз:
+              в базе лежит только его хэш, восстановить токен нельзя — можно
+              перевыпустить в консоли, «Настройки → API-токен».</p>
+            <code class="d-block text-break"
+                  style="font-size:.8rem">{{ details.api_token }}</code>
+            <p class="mb-0 mt-2 small text-muted">В письме его нет намеренно
+              (ТЗ п.6.1): почтовый ящик — не хранилище секретов.</p>
+          </div>
+          {% endif %}
+
           <a class="btn btn-primary" href="{{ console_url }}/login">Войти в консоль</a>
           <a class="btn btn-outline-secondary" href="{{ console_url }}/webphone">Веб-телефон</a>
         </div>

@@ -21,8 +21,13 @@ def get_session():
     return next(get_db())
 
 
-def tenant_filter(query):
+def scoped(query):
     """Журнал одной компании (ТЗ п.3).
+
+    Имя — scoped, а не tenant_filter. Функция с тем же именем, что импортирован
+    выше, затеняет импорт: её собственное тело начинает вызывать саму себя с
+    двумя аргументами и падает на TypeError. Экран журнала отвечал бы 500 на
+    каждом заходе, а проверка «страница вообще открывается» этого бы не заметила.
 
     У пользователя без tenant_id (платформенный администратор) фильтра нет —
     это осознанно и проверяемо, а не значение по умолчанию.
@@ -59,13 +64,13 @@ def show_log():
 
     with get_session() as session:
         # Определяем базовый запрос
-        stmt = tenant_filter(session.query(Call)).order_by(Call.call_start)
+        stmt = scoped(session.query(Call)).order_by(Call.call_start)
 
         # Применяем фильтры по дате
         stmt = stmt.filter(and_(Call.call_start >= from_date, Call.call_start < to_date))
     
         # Подсчёт общего количества записей
-        total_stmt = tenant_filter(session.query(func.count('*')).select_from(Call))
+        total_stmt = scoped(session.query(func.count('*')).select_from(Call))
         total_stmt = total_stmt.filter(and_(Call.call_start >= from_date,
                                             Call.call_start < to_date))
         total = session.execute(total_stmt).scalar()

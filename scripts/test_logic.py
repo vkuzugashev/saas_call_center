@@ -261,5 +261,166 @@ nc._webhook_cache['none'] = (None, _fresh)
 asyncio.run(nc._deliver(('none', 'call_start', {})))
 eq('tenant без строки в tenant_webhook -> POST не слан', len(_posts), 1)
 
+# ------------------------------------------------ статические грабли (не логика)
+# Два класса багов, которые живый стек НЕ ловит, потому что для них нужно
+# открыть именно эту страницу либо вызвать именно эту ручку:
+#
+#   1) Импорт, затенённый определением того же имени. Так /calls/log и /report
+#      падали в 500: `def tenant_filter(query)` переопределял импортированный
+#      `tenant_filter(query, column)`, и тело звало саму себя с двумя
+#      аргументами -> TypeError. Таблица в базе при этом цела и журнал есть.
+#
+#   2) Колонка есть в схеме, но нет в модели. Так весь API п.9.5 отвечал 500:
+#      mysql_insert(Contact).values(...) падает на «Unconsumed column names:
+#      created_at», хотя CREATE TABLE её объявляет.
+#
+# Проверка дешёвая и не требует ни Docker, ни БД.
+import ast
+import re
+import subprocess
+
+
+def _module_names(tree):
+    """(импортированные имена, имена объявленные на уровне модуля)."""
+    imported, defined = set(), set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for a in node.names:
+                imported.add(a.asname or a.name.split('.')[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                               ast.ClassDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    defined.add(t.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defined.add(node.target.id)
+    return imported, defined
+
+
+def _service_sources():
+    base = os.path.join(ROOT, 'services')
+    for svc in sorted(os.listdir(base)):
+        svc_dir = os.path.join(base, svc)
+        if not os.path.isdir(svc_dir):
+            continue
+        for sub in ('', 'pages', 'models'):
+            d = os.path.join(svc_dir, sub)
+            if not os.path.isdir(d):
+                continue
+            for fn in sorted(os.listdir(d)):
+                if fn.endswith('.py'):
+                    fp = os.path.join(d, fn)
+                    yield os.path.relpath(fp, ROOT), open(
+                        fp, encoding='utf-8').read()
+
+
+shadowed = []
+for rel, src in _service_sources():
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        shadowed.append(f'{rel} не разбирается: {exc}')
+        continue
+    for name in sorted(_module_names(tree)[0] & _module_names(tree)[1]):
+        shadowed.append(f'{rel}: {name}')
+eq('нет импорта, затенённого своим def/class/присваиванием', shadowed, [])
+
+# Самопроверка детектора. Проверка, которая не умеет краснеть, и есть ложная
+# зелёность — поэтому на исторической версии того же файла она обязана найти.
+_head = subprocess.run(
+    ['git', '--no-pager', 'show', 'HEAD:services/app/pages/call_log.py'],
+    cwd=ROOT, capture_output=True)
+_head_src = _head.stdout.decode('utf-8', 'replace')
+eq('детектор находит затенение в исторической версии (не всегда зелёный)',
+   _module_names(ast.parse(_head_src))[0] &
+   _module_names(ast.parse(_head_src))[1], {'tenant_filter'})
+
+
+def _sql_columns(sql, table):
+    m = re.search(rf'CREATE TABLE {re.escape(table)} \((.*?)\n\)', sql, re.S)
+    if not m:
+        return None
+    skip = ('PRIMARY', 'UNIQUE', 'KEY', 'INDEX', 'CONSTRAINT', 'FOREIGN', 'CHECK')
+    cols = []
+    for line in m.group(1).splitlines():
+        line = line.strip().rstrip(',')
+        if not line or line.startswith('--'):
+            continue
+        first = line.split()[0].strip('`').upper()
+        if first in skip:
+            continue
+        cols.append(line.split()[0].strip('`'))
+    return cols
+
+
+def _class_columns(tree, cls):
+    """Имена колонок класса вместе с наследуемыми от Base (updated_at)."""
+    cols = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in ('Base', cls):
+            for st in node.body:
+                if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                    cols.add(st.target.id)
+    return cols
+
+
+def _tablename(tree, cls):
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == cls:
+            for st in node.body:
+                if (isinstance(st, ast.Assign)
+                        and isinstance(st.targets[0], ast.Name)
+                        and st.targets[0].id == '__tablename__'
+                        and isinstance(st.value, ast.Constant)):
+                    return st.value.value
+    return None
+
+
+_model_src = open(os.path.join(ROOT, 'services', 'app', 'models',
+                               'model.py'), encoding='utf-8').read()
+_model_tree = ast.parse(_model_src)
+_model_classes = [n.name for n in _model_tree.body if isinstance(n, ast.ClassDef)
+                  and _tablename(_model_tree, n.name)]
+
+# 1) Страница обращается к Contact.<что-то>, чего в модели нет. Ровно так и
+#    выглядела поломка: csvout и api читали c.created_at, а колонки в классе не
+#    было. Проверяется по всем страницам сразу, а не списком «на глаз»: список
+#    устарел бы в тот день, когда кто-то добавит поле.
+used = {}
+for rel, src in _service_sources():
+    if not rel.startswith(os.path.join('services', 'app', 'pages')):
+        continue
+    for node in ast.walk(ast.parse(src)):
+        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id in _model_classes
+                and not node.attr.startswith('_')):
+            used.setdefault(node.value.id, set()).add(node.attr)
+
+dangling = []
+for cls, attrs in sorted(used.items()):
+    cols = _class_columns(_model_tree, cls)
+    for attr in sorted(attrs - cols):
+        dangling.append(f'{cls}.{attr}')
+eq('страницы не обращаются к колонке, которой нет в модели', dangling, [])
+
+# 2) Обратное: всё, что модель объявляет, обязано быть в схеме. Опечатка в
+#    имени колонки иначе всплывёт как 500 на первом же запросе к таблице.
+#    updated_at выправлена из проверки: её даёт Base, а в CREATE TABLE её может
+#    не быть у таблиц, которые создаёт initdb в другой формулировке.
+_saas = open(os.path.join(ROOT, 'services', 'mariadb', 'initdb',
+                          '02-saas.sql'), encoding='utf-8').read()
+invented = []
+for cls in _model_classes:
+    table = _tablename(_model_tree, cls)
+    schema = _sql_columns(_saas, table)
+    if schema is None:
+        continue      # таблица не из 02-saas.sql: схема Asterisk, users и т.п.
+    for col in sorted(_class_columns(_model_tree, cls) - set(schema)
+                      - {'updated_at'}):
+        invented.append(f'{table}.{col}')
+eq('модель не выдумывает колонок, которых нет в схеме', invented, [])
+
 print(f'\nПРОБЛЕМ: {fail}')
 sys.exit(1 if fail else 0)

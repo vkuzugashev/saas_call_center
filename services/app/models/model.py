@@ -240,7 +240,18 @@ class Contact(Base):
     phone: Mapped[str] = mapped_column(String(24))
     email: Mapped[Optional[str]] = mapped_column(String(200))
     tags: Mapped[Optional[str]] = mapped_column(String(255))
-
+    # Правка А (ТЗ п.9.1). contact_type — тег строки, а не лид-сущность:
+    # воронки, стадий и «преобразования лида» в продукте нет (ТЗ п.13).
+    contact_type: Mapped[str] = mapped_column(String(20), default='contact')
+    owner_user_id: Mapped[Optional[int]] = mapped_column(BigInteger)
+    source: Mapped[str] = mapped_column(String(10), default='manual')
+    # Колонка обязана быть в модели, а не только в БД. created_at стоит в
+    # схеме как NOT NULL DEFAULT CURRENT_TIMESTAMP (initdb), её заполняет
+    # загрузка CSV, её читает CSV-экспорт и GET /api/v1/contacts. Без неё
+    # mysql_insert(Contact).values(...) падает на «Unconsumed column names:
+    # created_at», а чтение бьётся об AttributeError — то есть весь API п.9.5
+    # отвечает 500, хотя таблица в базе полностью готова.
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
 
     def __repr__(self):
         return f'<Contact {self.name}>'
@@ -301,6 +312,26 @@ class Tenant(Base):
     max_trunks: Mapped[int] = mapped_column(Integer, default=1)
     monthly_call_limit: Mapped[int] = mapped_column(Integer, default=100)
     email: Mapped[Optional[str]] = mapped_column(String(200))
+    # Правка Е: в БД только хэш токена. Сам JWT показывается один раз при
+    # выпуске, поэтому восстановить его нельзя — только перевыпустить.
+    api_token_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    api_token_created_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+
+class TenantWebhook(Base):
+    """Настройка исходящего webhook (Правка Г, ТЗ п.9.4): одна на компанию.
+
+    Пустой url = выключено: ни одного POST, а не запрос в пустоту. Отправкой
+    занимается app_new_call, здесь только настройка, которую правит консоль.
+    """
+    __tablename__ = 'tenant_webhook'
+
+    tenant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    url: Mapped[str] = mapped_column(String(500), default='')
+    ev_start: Mapped[int] = mapped_column(SmallInteger, default=1)
+    ev_end: Mapped[int] = mapped_column(SmallInteger, default=1)
+    ev_missed: Mapped[int] = mapped_column(SmallInteger, default=1)
+    ev_lead: Mapped[int] = mapped_column(SmallInteger, default=1)
 
 
 class TenantExtension(Base):

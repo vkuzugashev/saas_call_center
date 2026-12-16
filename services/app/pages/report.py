@@ -13,8 +13,12 @@ def get_session():
     return next(get_db())
 
 
-def tenant_filter(query):
-    """Отчёт считается по звонкам своей компании (ТЗ п.3, экран 4)."""
+def scoped(query):
+    """Отчёт считается по звонкам своей компании (ТЗ п.3, экран 4).
+
+    Имя scoped, а не tenant_filter: одноимённая функция затеняет импорт и
+    вызывает саму себя с двумя аргументами — экран падал на TypeError.
+    """
     return tenant_filter(query, Call.tenant_id)
 
 
@@ -31,7 +35,7 @@ def report():
     start_date = datetime.now() - timedelta(days=30)
     
     with get_session() as session:
-        calls = tenant_filter(session.query(Call)).filter(
+        calls = scoped(session.query(Call)).filter(
             Call.call_start >= start_date).all()
 
         # Группируем данные по звонящему и отделу
@@ -79,7 +83,7 @@ def download_report():
     start_date = datetime.now() - timedelta(days=30)
     
     with get_session() as session:
-        calls = tenant_filter(session.query(Call)).filter(
+        calls = scoped(session.query(Call)).filter(
             Call.call_start >= start_date).all()
 
         # Группируем данные по звонящему и отделу

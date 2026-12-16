@@ -9,6 +9,7 @@ from flask_login import current_user, login_required
 from sqlalchemy import or_
 from models.model import get_db, Contact
 from pages.auth import tenant_filter
+from pages.csvout import contacts_csv
 
 logger = logging.getLogger("contacts")
 contacts_bp = Blueprint('contacts_bp', __name__, template_folder='../templates/contacts')
@@ -99,22 +100,26 @@ def delete_contact(id):
 @contacts_bp.route('/contacts/download', methods=['GET'])
 @login_required
 def download_contacts():
+    """Кнопка «Выгрузить CSV». Тот же экспорт, что GET /api/v1/contacts.
+
+    Здесь не было return: функция присваивала output и заканчивалась, Flask
+    получал None и отвечал 500. Строки, которые должны были вешать заголовки,
+    лежали в конце upload_contacts после всех return и никогда не исполнялись.
+    """
+    tid = tenant_id()
+    if not tid:
+        flash('Выгрузка контактов доступна пользователю компании.', 'warning')
+        return redirect(url_for('contacts_bp.contacts'))
+
     with get_session() as session:
-        rows = scoped(session.query(Contact)).all()
+        text, _ = contacts_csv(session, tid,
+                               contact_type=request.args.get('contact_type') or None,
+                               search=request.args.get('search') or None)
 
-        si = io.StringIO()
-        writer = csv.writer(si)
-        writer.writerow(CSV_HEADER)
-
-        for contact in rows:
-            writer.writerow([
-                contact.name,
-                contact.phone,
-                contact.email or '',
-                contact.tags or '',
-            ])
-
-    output = make_response(si.getvalue())
+    resp = make_response(text)
+    resp.headers['Content-Type'] = 'text/csv; charset=utf-8'
+    resp.headers['Content-Disposition'] = 'attachment; filename=contacts.csv'
+    return resp
 
 
 @contacts_bp.route('/contacts/upload', methods=['GET', 'POST'])
@@ -168,6 +173,10 @@ def upload_contacts():
                         contact.name = name or contact.name
                         contact.email = email
                         contact.tags = tags
+                        # Перезаписывать тип и источник у уже существующего
+                        # контакта нельзя: лид, которого менеджер перевёл в
+                        # «контрагенты», вернулся бы в лиды при следующем
+                        # импорте того же файла.
                         contact.updated_at = upload_time
                     else:
                         session.add(Contact(
@@ -176,6 +185,8 @@ def upload_contacts():
                             phone=phone,
                             email=email,
                             tags=tags,
+                            contact_type='contact',
+                            source='csv',
                             created_at=upload_time,
                             updated_at=upload_time,
                         ))
@@ -189,8 +200,3 @@ def upload_contacts():
     finally:
         if os.path.exists(filepath):
             os.remove(filepath)
-
-    output.headers["Content-Disposition"] = "attachment; filename=contacts.csv"
-    output.headers["Content-type"] = "text/csv"
-
-    return output

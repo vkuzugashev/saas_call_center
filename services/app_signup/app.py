@@ -28,6 +28,7 @@
 """
 
 import json
+import hashlib
 import logging
 import os
 import re
@@ -40,6 +41,7 @@ import uuid
 import pymysql
 import redis
 import smtplib
+import jwt
 from email.message import EmailMessage
 from flask import Flask, jsonify, redirect, render_template, request, url_for
 from werkzeug.security import generate_password_hash
@@ -81,6 +83,31 @@ HEALTH_INTERVAL = 10
 FREE_PLAN = {'plan': 'free', 'status': 'trial', 'max_extensions': 5,
              'max_trunks': 1, 'monthly_call_limit': 100}
 EXTENSIONS_AT_SIGNUP = 2
+
+# ТЗ п.6.1 (Правка Е): API-токен выпускается здесь же, где и компания. Секрет
+# общий с app_client (env_file у всех сервисов один) — и это единственная
+# причина, по которой app_signup вообще умеет подписывать JWT.
+JWT_SECRET = os.environ.get('JWT_SECRET', '')
+# Токен не бессрочный: «один валидный токен в момент» означает, что утечка
+# перестаёт быть опасной когда-нибудь. Год — компромисс между «не успели
+# перевыпустить» и «не надоело перевыпускать».
+JWT_TTL_SECONDS = int(os.environ.get('JWT_TTL_SECONDS', str(365 * 86400)))
+
+
+def make_api_token(slug):
+    """JWT (sub = tenant_id) и его sha256-хэш для tenants.api_token_hash.
+
+    Форма расчёта обязана совпадать с app/pages/api.py: token_hash и алгоритм.
+    Дублирование намеренное и того же рода, что ENDPOINT_TEMPLATE ниже — два
+    сервиса не имеют общего пакета, а расхождение в одном месте дало бы токен,
+    который успешно выпущен и никогда не принят.
+    """
+    now = int(time.time())
+    payload = {'sub': slug, 'iat': now, 'exp': now + JWT_TTL_SECONDS,
+               'iss': 'app_signup'}
+    token = jwt.encode(payload, JWT_SECRET, algorithm='HS256')
+    return token, hashlib.sha256(token.encode('utf-8')).hexdigest()
+
 
 # Шаблон tenant-base (ТЗ п.6.1). Совпадает с app/pages/extens.py намеренно:
 # расхождение в одном поле = компания регистрируется с одними настройками, а
@@ -203,14 +230,25 @@ def provision(conn, slug, company, email, fio, password, did):
     queue = f'{slug}-queue'
     details = {'slug': slug, 'queue': queue, 'extensions': [], 'did': did}
 
+    # Токен выпускается до INSERT и кладётся в ту же транзакцию: компания без
+    # API-токена была бы компанией, которой нечего показывать на «Настройки →
+    # API-токен», а вторым UPDATE это уже не чинится (падение между ними
+    # оставило бы компанию без токена навсегда).
+    api_token = None
+    api_hash = None
+    if JWT_SECRET:
+        api_token, api_hash = make_api_token(slug)
+
     with conn.cursor() as cur:
         cur.execute(
             'INSERT INTO tenants (id, name, plan, status, max_extensions, '
-            '                    max_trunks, monthly_call_limit, email) '
-            'VALUES (%s, %s, %s, %s, %s, %s, %s, %s)',
+            '                    max_trunks, monthly_call_limit, email, '
+            '                    api_token_hash, api_token_created_at) '
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            'NOW())',
             (slug, company, FREE_PLAN['plan'], FREE_PLAN['status'],
              FREE_PLAN['max_extensions'], FREE_PLAN['max_trunks'],
-             FREE_PLAN['monthly_call_limit'], email))
+             FREE_PLAN['monthly_call_limit'], email, api_hash))
 
         # Логин = email: он уже уникален в голове клиента и не требует
         # второго поля в форме (ТЗ п.6.1: минимум полей).
@@ -310,6 +348,9 @@ def provision(conn, slug, company, email, fio, password, did):
                 (did.replace(' ', ''), slug))
             details['did'] = did.replace(' ', '')
 
+    # Сам токен возвращается наружу ровно один раз — показать его больше нечем,
+    # в БД лежит только хэш (ТЗ п.6.1).
+    details['api_token'] = api_token
     return details
 
 
