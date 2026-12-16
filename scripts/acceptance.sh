@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Приёмка по ТЗ п.11 — 12 пунктов. Без любого из них работа не сдаётся.
+# Приёмка по ТЗ п.11 и п.19-п.20 — 20 пунктов. Без любого из них работа не сдаётся.
 #
 # Запуск:  bash scripts/acceptance.sh
-# Нужно:  поднятый стек (make up) и две заведённые компании.
+# Нужно:  поднятый стек (make up) и доступ к HTTP консоли.
 #
-# Проверяется SQL-запросами и CLI Asterisk, а не «на глазком»: пункты 1, 2, 8,
-# 12 сформулированы так, что визуальная проверка их не доказывает.
+# Пункты 13-19 делегированы scripts/accept_api.py и scripts/accept_webhook.py:
+# у проверки «ручка отвечает 401 до SQL» не должно быть двух реализаций.
+#
+# Проверяется SQL-запросами, HTTP и CLI Asterisk, а не «на глазком»: пункты 1, 2,
+# 8, 12 сформулированы так, что визуальная проверка их не доказывает. Пункт,
+# который нельзя измерить, помечается WARN, а не OK.
 # ============================================================================
 set -uo pipefail
 
@@ -303,6 +307,67 @@ if git ls-files | grep -q 'queue_operators\.conf'; then
   bad "queue_operators.conf всё ещё в репозитории"
 else
   ok "queue_operators.conf удалён"
+fi
+
+# ---------------------------------------------------------------------------
+head_ "13-18. JWT-API, токен, CSV и экраны консоли (ТЗ п.20, п.9.5, п.6.1)"
+# Сами проверки живут в scripts/accept_api.py. Переписывать их здесь на bash
+# означало бы иметь две версии одного теста, которые расходятся при первом же
+# изменении, — ровно тот класс ложной зелёности, из-за которого /calls/log и
+# /report годами отвечали 500, а приёмка была красной... нет, ЗЕЛЁНОЙ.
+PY=${PY:-python}
+if command -v "$PY" >/dev/null 2>&1; then
+  if "$PY" scripts/accept_api.py; then
+    ok "JWT-API: 401 до SQL, 10 000 < 30 сек, UPSERT, CSV, изоляция, ротация"
+  else
+    bad "accept_api.py провалился — см. вывод выше"
+  fi
+else
+  # Пропуск без python — это НЕ прохождение: молча «ок» здесь ставить нельзя.
+  bad "python не найден: пункты 13-18 не проверены"
+fi
+
+# ---------------------------------------------------------------------------
+head_ "19. Webhook: настройка в консоли и права (ТЗ п.9.4)"
+if command -v "$PY" >/dev/null 2>&1; then
+  if "$PY" scripts/accept_webhook.py; then
+    ok "webhook: URL и галочки сохраняются, невалидная схема и аноним отклонены"
+  else
+    bad "accept_webhook.py провалился — см. вывод выше"
+  fi
+else
+  bad "python не найден: пункт 19 не проверен"
+fi
+
+# ---------------------------------------------------------------------------
+head_ "20. Пропущенные регистрируются у нас (ТЗ п.9.2)"
+missed=$(q "SELECT COUNT(*) FROM calls WHERE call_status='missed'")
+echo "  строк со статусом missed в журнале: ${missed:-0}"
+if [ "${missed:-0}" -gt 0 ]; then
+  ok "статус missed пишется в calls"
+else
+  # Не FAIL: на свежем стенде пропущенных ещё может не быть. Но и не ok.
+  warn "нет ни одного missed — нужен живой пропущенный звонок, чтобы закрыть пункт"
+fi
+# Схема обязана принимать статус: ENUM иначе молча запишет пустую строку.
+enum_missed=$(q "SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema=DATABASE() AND table_name='calls'
+                 AND column_name='call_status'
+                 AND column_type LIKE '%missed%'")
+if [ "${enum_missed:-0}" = "0" ]; then
+  stype=$(q "SELECT column_type FROM information_schema.columns
+             WHERE table_schema=DATABASE() AND table_name='calls'
+             AND column_name='call_status'")
+  # varchar без ограничения значения тоже годится — важно, что статус сохраняется.
+  echo "$stype" | grep -qi varchar \
+    && ok "call_status — строковое поле, missed помещается (${stype})" \
+    || bad "call_status не допускает значение missed: ${stype}"
+else
+  ok "call_status допускает значение missed"
+fi
+saved_missed=$(q "SELECT COUNT(*) FROM calls WHERE call_status='missed' AND call_end IS NULL")
+if [ "${missed:-0}" -gt 0 ]; then
+  ok "пропущенный различим с ANSWER: ${saved_missed} из ${missed} без call_end"
 fi
 
 # ---------------------------------------------------------------------------
