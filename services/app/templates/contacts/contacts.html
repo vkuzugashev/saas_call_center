@@ -3,50 +3,73 @@
 
 {% block title %}Контакты{% endblock %}
 
+{% set type_names = {'lead': 'Лид', 'contact': 'Контакт', 'counterparty': 'Контрагент'} %}
+
 {% block content %}
 <h1>Контакты</h1>
-<div class="d-flex justify-content-between align-items-center mb-3">
-   <!-- Фильтр по номеру телефона и частичному совпадению с name -->
-   <form method="GET" action="{{ url_for('contacts_bp.contacts') }}" class="d-flex">
-      <input type="text" name="search" placeholder="Поиск по номеру телефона или имени" class="form-control me-2" value="{% if search %}{{ search }}{% endif %}">
-      <button type="submit" class="btn btn-primary">Поиск</button>
+<div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+   <!-- Фильтр: поиск + тип. Оба уходят на бэкенд, а не добираются в JS:
+        человек, который видит список, не должен видеть чужие строки. -->
+   <form method="GET" action="{{ url_for('contacts_bp.contacts') }}"
+         class="d-flex flex-wrap gap-2">
+      <input type="text" name="search" placeholder="Номер или имя"
+             class="form-control" style="width:auto"
+             value="{% if search %}{{ search }}{% endif %}">
+      <select name="contact_type" class="form-select" style="width:auto">
+         <option value="">Все типы</option>
+         {% for t in types %}
+            <option value="{{ t }}" {% if contact_type == t %}selected{% endif %}>
+               {{ type_names.get(t, t) }}</option>
+         {% endfor %}
+      </select>
+      <button type="submit" class="btn btn-primary">Применить</button>
    </form>
-   <div class="d-flex">
-      <div class="col">
-         <a href="{{ url_for('contacts_bp.upload_contacts') }}" class="btn btn-primary ms-auto">Загрузить файл</a>
-         <a href="{{ url_for('contacts_bp.download_contacts') }}" class="btn btn-primary ms-2">Выгрузить файл</a>
-       </div>
+   <div>
+      <a href="{{ url_for('contacts_bp.upload_contacts') }}" class="btn btn-outline-primary">Загрузить CSV</a>
+      <a href="{{ url_for('contacts_bp.download_contacts', search=search or '', contact_type=contact_type or '') }}"
+         class="btn btn-primary">Выгрузить контакты (CSV)</a>
    </div>
 </div>
 
-
-<!-- Таблица с контактами -->
-<table class="table table-striped">
+<table class="table table-striped align-middle">
    <thead>
        <tr>
-           <th>ID</th>
            <th>Имя</th>
-           <th>Номер телефона</th>
-           <th>Дата звонка</th>
-           <th>Лид</th>
-           <th>Заметка</th>
+           <th>Номер</th>
+           <th>Тип</th>
+           <th>Источник</th>
+           <th>Email</th>
+           <th>Метки</th>
            <th>Действия</th>
        </tr>
    </thead>
    <tbody>
        {% for contact in contacts %}
        <tr>
-           <td>{{ contact.id }}</td>
            <td>{{ contact.name }}</td>
-           <td>{{ contact.phone }}</td>
-           <td>{{ contact.call_date }}</td>
-           <td><input type="checkbox" {% if contact.is_lead %} checked {% endif %}></td>
-           <td>{{ contact.note }}</td>
+           <td><code>{{ contact.phone }}</code></td>
            <td>
-               <a href="{{ url_for('contacts_bp.edit_contact', id=contact.id) }}" class="btn btn-primary btn-sm">Редактировать</a>
-               <a href="{{ url_for('contacts_bp.delete_contact', id=contact.id) }}" class="btn btn-danger">Удалить</a>
+              {% if contact.contact_type == 'lead' %}
+                 <span class="badge bg-warning text-dark">Лид</span>
+              {% elif contact.contact_type == 'counterparty' %}
+                 <span class="badge bg-info text-dark">Контрагент</span>
+              {% else %}
+                 <span class="badge bg-secondary">Контакт</span>
+              {% endif %}
+           </td>
+           {# Источник важен ровно одним: авто-лид неотличим от загруженного,
+              и клиент начинает спорить, откуда взялась строка. #}
+           <td class="small text-muted">{{ contact.source }}</td>
+           <td class="small">{{ contact.email or '' }}</td>
+           <td class="small">{{ contact.tags or '' }}</td>
+           <td>
+               <a href="{{ url_for('contacts_bp.edit_contact', id=contact.id) }}" class="btn btn-primary btn-sm">Изменить</a>
+               <a href="{{ url_for('contacts_bp.delete_contact', id=contact.id) }}" class="btn btn-outline-danger btn-sm">Удалить</a>
            </td>
        </tr>
+       {% else %}
+       <tr><td colspan="7" class="text-muted">Контактов пока нет. Новый входящий
+           номер появится здесь сам, как лид.</td></tr>
        {% endfor %}
    </tbody>
 </table>

@@ -6,11 +6,11 @@
 
 <h1>Журнал звонков</h1>
 
-<!-- Фильтр по дате -->
+<!-- Фильтр по дате + пропущенные + контакт (ТЗ п.7 экран 4, п.9.2) -->
     <div class="row mb-3">
-        <div class="col-md-6">
+        <div class="col-12">
             <form method="GET" action="{{ url_for('call_log_bp.show_log') }}">
-                <div class="row gx-2 align-items-center">
+                <div class="row gx-2 gy-2 align-items-center">
                     <div class="col-auto">
                         <label for="fromdt" class="col-form-label">От:</label>
                     </div>
@@ -24,41 +24,79 @@
                         <input type="date" id="todt" name="todt" value="{{ todt }}" class="form-control" required>
                     </div>
                     <div class="col-auto">
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" id="missed" name="missed" value="1"
+                                   {% if missed %}checked{% endif %}>
+                            <label class="form-check-label" for="missed">Только пропущенные</label>
+                        </div>
+                    </div>
+                    {% if contact_id %}
+                    <div class="col-auto">
+                        <span class="badge bg-info text-dark">по контакту #{{ contact_id }}
+                            <a href="{{ url_for('call_log_bp.show_log', fromdt=fromdt, todt=todt, missed=missed) }}"
+                               class="text-decoration-none ms-1">&times;</a>
+                        </span>
+                        <input type="hidden" name="contact_id" value="{{ contact_id }}">
+                    </div>
+                    {% endif %}
+                    <div class="col-auto">
                         <button type="submit" class="btn btn-primary">Применить</button>
+                    </div>
+                    <div class="col-auto">
+                        <a class="btn btn-outline-primary"
+                           href="{{ url_for('call_log_bp.export_calls_csv', fromdt=fromdt, todt=todt,
+                                            missed=missed, contact_id=contact_id or '') }}">
+                           Выгрузить звонки (CSV)</a>
                     </div>
                 </div>
             </form>
         </div>
     </div>
 
-<!-- Таблица с журнал звонков -->
+<!-- Таблица журнала -->
 <table  class="table table-striped table-hover">
     <thead>
         <tr>
-            <th scope="col">ID</th>
             <th scope="col">Время звонка</th>
-            <th scope="col">Время окончания</th>
             <th scope="col">Позвонил</th>
             <th scope="col">Ответил</th>
-            <th scope="col">Статус звонка</th>
+            <th scope="col">Статус</th>
             {% if modules['MOD_RECORD'] %}
-            <th scope="col">Аудио запись</th>
+            <th scope="col">Запись</th>
             {% endif %}
             {% if modules['MOD_TRANSCRIPT'] %}
-            <th scope="col">Диалог</th>
             <th scope="col">Расшифровка</th>
             {% endif %}
         </tr>
     </thead>
     <tbody>
-        {% for call in pagination.items %}
+        {% for row in pagination.items %}
+        {% set call = row.call %}
         <tr>
-            <td>{{ call.id }}</td>
             <td>{{ call.call_start }}</td>
-            <td>{{ call.call_end }}</td>
-            <td>{{ call.caller }} {{ contacts.get(call.caller, '') }}</td>
-            <td>{{ call.callee }} {{ contacts.get(call.callee, '') }}</td>
-            <td>{{ call.call_status }}</td>
+            <td>
+                {{ call.caller }}
+                {# Имя — ссылка, а не просто текст: тап по контакту и есть
+                   фильтр «все звонки по контакту» (ТЗ п.9.1, Правка Б). #}
+                {% if row.contact_name %}
+                   <a href="{{ url_for('call_log_bp.show_log', fromdt=fromdt, todt=todt,
+                                        contact_id=call.contact_id) }}">
+                      {{ row.contact_name }}</a>
+                   {% if row.contact_type == 'lead' %}<span class="badge bg-warning text-dark">Лид</span>
+                   {% elif row.contact_type == 'counterparty' %}<span class="badge bg-info text-dark">Контрагент</span>
+                   {% endif %}
+                {% else %}
+                   <span class="text-muted small">нет в справочнике</span>
+                {% endif %}
+            </td>
+            <td>{{ call.callee }}</td>
+            <td>
+                {% if call.call_status == 'missed' %}
+                    <span class="badge bg-danger">Пропущенный</span>
+                {% else %}
+                    {{ call.call_status }}
+                {% endif %}
+            </td>
             {% if modules['MOD_RECORD'] %}
             <td>
                 {% if call.record_file %}
@@ -68,23 +106,19 @@
             {% endif %}
             {% if modules['MOD_TRANSCRIPT'] %}
             <td>
-                {% if call.dialog %}
-                <button type="button" class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#dialogModal" data-bs-whatever="dialog{{call.id}}">
-                    Показать
-                </button>
-                <div id="dialog{{call.id}}" style="display: none">{{ call.dialog }}</div>
-                {% endif %}
-            </td>
-            <td>
                 {% if call.transcription_status == 0 %}
                     <span class="badge bg-secondary">Ожидает</span>
                 {% elif call.transcription_status == 1 %}
                     <span class="badge bg-success">Готово</span>
+                    {% if row.text %}
                     <button type="button" class="btn btn-primary btn-sm mt-1" data-bs-toggle="modal" data-bs-target="#transcriptionModal" data-bs-whatever="transcription{{call.id}}">
                         Открыть
                     </button>
-                    <div id="transcription{{call.id}}" style="display: none">{{ call.transcription }}</div>
-                    <div id="fullTranscription{{call.id}}" style="display: none">{{ call.transcription }}</div>
+                    <div id="transcription{{call.id}}" style="display: none">{{ row.text }}</div>
+                    {% endif %}
+                    {% if row.summary %}
+                       <div class="small text-muted mt-1">{{ row.summary }}</div>
+                    {% endif %}
                 {% elif call.transcription_status == -1 %}
                     <span class="badge bg-danger">Ошибка</span>
                 {% else %}
@@ -93,6 +127,8 @@
             </td>
             {% endif %}
         </tr>
+        {% else %}
+        <tr><td colspan="6" class="text-muted">За выбранные условия звонков нет.</td></tr>
         {% endfor %}
     </tbody>
 </table>
@@ -102,39 +138,21 @@
     <ul class="pagination">
         <!-- Первая страница -->
         <li class="page-item {% if not pagination.has_prev %}disabled{% endif %}">
-            <a class="page-link" href="{{ url_for('call_log_bp.show_log', fromdt=fromdt, todt=todt, page=pagination.prev_num) }}">«</a>
+            <a class="page-link" href="{{ url_for('call_log_bp.show_log', fromdt=fromdt, todt=todt, missed=missed, contact_id=contact_id or '', page=pagination.prev_num) }}">«</a>
         </li>
         <!-- Нумерация страниц -->
         {% for page_num in pagination.iter_pages() %}
         <li class="page-item {% if page_num == pagination.page %}active{% endif %}">
-            <a class="page-link" href="{{ url_for('call_log_bp.show_log', fromdt=fromdt, todt=todt, page=page_num) }}">{{ page_num }}</a>
+            <a class="page-link" href="{{ url_for('call_log_bp.show_log', fromdt=fromdt, todt=todt, missed=missed, contact_id=contact_id or '', page=page_num) }}">{{ page_num }}</a>
         </li>
         {% endfor %}
         <!-- Последняя страница -->
         <li class="page-item {% if not pagination.has_next %}disabled{% endif %}">
-            <a class="page-link" href="{{ url_for('call_log_bp.show_log', fromdt=fromdt, todt=todt, page=pagination.next_num) }}">»</a>
+            <a class="page-link" href="{{ url_for('call_log_bp.show_log', fromdt=fromdt, todt=todt, missed=missed, contact_id=contact_id or '', page=pagination.next_num) }}">»</a>
         </li>
 </ul>
 </nav>
 
-
-<!-- Модальное окно для перевода -->
-<div class="modal fade" id="dialogModal" tabindex="-1" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-scrollable" role="document">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h5 class="modal-title" id="dialogModalLabel">Диалог</h5>
-                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-            </div>
-            <div class="modal-body">
-                <span id="dialogText" style="white-space: pre-line"></span>
-            </div>
-            <div class="modal-footer">
-                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Закрыть</button>
-            </div>
-        </div>
-    </div>
-</div>
 
 <!-- Модальное окно для расшифровки -->
 <div class="modal fade" id="transcriptionModal" tabindex="-1" aria-hidden="true">
@@ -164,31 +182,12 @@
 
 {% block script %}
 <script>
-    const dialogModal = document.getElementById('dialogModal')
-    if (dialogModal) {
-        dialogModal.addEventListener('show.bs.modal', event => {
-            // Button that triggered the modal
-            const button = event.relatedTarget
-            // Extract info from data-bs-* attributes
-            const dialogId = button.getAttribute('data-bs-whatever')
-            // If necessary, you could initiate an Ajax request here
-            // and then do the updating in a callback.
-            const dialogText = document.getElementById(dialogId)
-
-            // Update the modal's content.
-            const modalBodyText = dialogModal.querySelector('.modal-body #dialogText')
-
-            modalBodyText.innerHTML = dialogText.innerHTML
-        })
-    }
-
     const transcriptionModal = document.getElementById('transcriptionModal');
     if (transcriptionModal) {
         transcriptionModal.addEventListener('show.bs.modal', event => {
             const button = event.relatedTarget;
             const transcriptionId = button.getAttribute('data-bs-whatever');
             const transcriptionText = document.getElementById(transcriptionId);
-            const fullTranscription = document.getElementById('full' + transcriptionId);
             const modalBodyText = transcriptionModal.querySelector('.modal-body #transcriptionText');
             const audioElement = document.getElementById('callAudio');
             const playButton = document.getElementById('playAudioBtn');
@@ -206,8 +205,11 @@
                 audioElement.play();
             };
 
-            // Настройка кнопки скачивания
-            downloadButton.href = 'data:text/plain;charset=utf-8,' + encodeURIComponent(fullTranscription.innerHTML);
+            // Настройка кнопки скачивания. Отдельного div с полным текстом
+            // больше нет: текст лежит в call_transcriptions и приходит одним
+            // узлом, а ссылки на несуществующий id давали TypeError в момент
+            // открытия окна — кнопка «Скачать» просто переставала работать.
+            downloadButton.href = 'data:text/plain;charset=utf-8,' + encodeURIComponent(transcriptionText.textContent || '');
         });
     }
 </script>

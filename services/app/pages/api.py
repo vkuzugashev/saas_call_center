@@ -358,7 +358,7 @@ def api_calls_export():
                     .order_by(Call.call_start.desc()).limit(limit).offset(offset)
                     .all())
             data = []
-            for call, cname, ctype, category, summary in rows:
+            for call, cname, ctype, category, summary, _text in rows:
                 data.append({
                     'id': call.id,
                     'call_start': call.call_start.isoformat() if call.call_start else None,

@@ -10,6 +10,7 @@ from sqlalchemy import or_
 from models.model import get_db, Contact
 from pages.auth import tenant_filter
 from pages.csvout import contacts_csv
+from pages.api import CONTACT_TYPES
 
 logger = logging.getLogger("contacts")
 contacts_bp = Blueprint('contacts_bp', __name__, template_folder='../templates/contacts')
@@ -40,6 +41,7 @@ def scoped(query):
 @login_required
 def contacts():
     search = request.args.get('search')
+    ctype = request.args.get('contact_type') or None
 
     with get_session() as session:
         query = scoped(session.query(Contact))
@@ -50,9 +52,14 @@ def contacts():
                     Contact.name.like(f'%{search}%')
                 )
             )
+        # Тип — не украшение списка: приёмка считает лиды отдельно, и без
+        # фильтра экран «показать все лиды» пришлось бы листать глазами.
+        if ctype in CONTACT_TYPES:
+            query = query.filter(Contact.contact_type == ctype)
         result = query.all()
 
     return render_template('contacts.html', contacts=result, search=search,
+                           contact_type=ctype, types=CONTACT_TYPES,
                            modules=current_app.config['modules'])
 
 
@@ -71,11 +78,19 @@ def edit_contact(id):
             contact.phone = request.form.get('phone')
             contact.email = request.form.get('email')
             contact.tags = request.form.get('tags')
+            # Разметку типа ведёт клиент (ТЗ п.9.1): лид -> контакт ->
+            # контрагент. Шаблон до этого показывал чекбокс «Лид» от старой
+            # таблицы contacts, где такой колонки нет: управление выглядело
+            # живым, а значение никуда не писалося.
+            new_type = request.form.get('contact_type')
+            if new_type in CONTACT_TYPES:
+                contact.contact_type = new_type
             session.commit()
             flash('Контакт успешно обновлен!', 'success')
             return redirect(url_for('contacts_bp.contacts'))
 
     return render_template('edit_contact.html', contact=contact,
+                           types=CONTACT_TYPES,
                            modules=current_app.config['modules'])
 
 

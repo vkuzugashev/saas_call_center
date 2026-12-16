@@ -57,16 +57,20 @@ def contacts_csv(session, tenant_id, contact_type=None, search=None):
 
 
 def calls_select(session, tenant_id, status=None, contact_id=None,
-                 missed_only=False):
+                 missed_only=False, date_from=None, date_to=None):
     """Один запрос на экран журнала, кнопку CSV и GET /api/v1/calls.
 
     summary берётся из call_transcriptions отдельным LEFT JOIN: держать текст
     транскрибации в самой таблице calls означало бы тащить 10-50 КБ на строку
     в самой горячей таблице журнала.
+
+    ФИО и тип контакта — тоже JOIN, а не второй запрос на строку: экран
+    «История» обязан показывать, КТО звонил, за один проход (ТЗ п.9.1).
     """
     q = (session.query(
             Call, Contact.name, Contact.contact_type,
-            CallCategory.name, CallTranscription.summary)
+            CallCategory.name, CallTranscription.summary,
+            CallTranscription.text)
          .outerjoin(Contact, Contact.id == Call.contact_id)
          .outerjoin(CallCategory, CallCategory.id == Call.category_id)
          .outerjoin(CallTranscription, CallTranscription.call_id == Call.id)
@@ -77,6 +81,10 @@ def calls_select(session, tenant_id, status=None, contact_id=None,
         q = q.filter(Call.call_status == 'missed')
     if contact_id:
         q = q.filter(Call.contact_id == contact_id)
+    if date_from:
+        q = q.filter(Call.call_start >= date_from)
+    if date_to:
+        q = q.filter(Call.call_start < date_to)
     return q
 
 
@@ -86,7 +94,7 @@ def calls_csv(session, tenant_id, **filters):
 
     si, w = _writer()
     w.writerow(CALLS_HEADER)
-    for call, cname, ctype, category, summary in rows:
+    for call, cname, ctype, category, summary, _text in rows:
         duration = ''
         if call.call_start and call.call_end:
             duration = int((call.call_end - call.call_start).total_seconds())

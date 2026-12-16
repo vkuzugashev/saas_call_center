@@ -36,6 +36,99 @@
    {% endif %}
 </div>
 
+<h2>API-токен</h2>
+<div class="mb-3">
+   {% if not tenant.has_token and not new_token %}
+      <p class="text-muted">Токен ещё не выпускался для этой компании.</p>
+   {% endif %}
+
+   {% if new_token %}
+      {# Секрет показывается ровно этот раз: в базе только его sha256. #}
+      <div class="alert alert-warning">
+         <p class="mb-2"><strong>Скопируйте сейчас.</strong> Это единственная
+            возможность увидеть токен: в базе лежит только хэш, поэтому после
+            перезагрузки страницы он не появится — только перевыпуск.</p>
+         <code class="d-block text-break" style="font-size:.8rem">{{ new_token }}</code>
+         <p class="mb-0 mt-2 small">Предыдущий токен отозван в ту же секунду:
+            его хэш перезаписан, и любая ручка отвечает на него 401.</p>
+      </div>
+   {% else %}
+      <p>
+         {% if tenant.has_token %}
+            <span class="badge bg-success">токен выпущен</span>
+            {% if tenant.created_at %}<span class="text-muted">выпущен {{ tenant.created_at }}</span>{% endif %}
+         {% else %}
+            <span class="badge bg-secondary">токен не выпускался</span>
+         {% endif %}
+      </p>
+   {% endif %}
+
+   {% if not jwt_ready %}
+      <div class="alert alert-danger py-2">
+         В окружении не задан <code>JWT_SECRET</code> — выпускать и проверять
+         токены нечем, API отвечает 503. Задайте его в <code>services/.env</code>.
+      </div>
+   {% endif %}
+
+   {% if is_admin %}
+   <form method="POST" action="{{ url_for('settings_bp.rotate_api_token') }}"
+         onsubmit="return confirm('Старый токен перестанет работать сразу. Продолжить?');">
+      <button type="submit" class="btn btn-outline-primary">Сгенерировать новый</button>
+   </form>
+   {% else %}
+   <p class="small text-muted">Выпустить токен может только администратор компании.</p>
+   {% endif %}
+
+   <p class="small text-muted mt-2">
+      Одна роль на весь tenant: загрузка и выгрузка контактов и журнала.
+      Тест: <code>curl -H "Authorization: Bearer &lt;токен&gt;"
+      {{ request.url_root.rstrip('/') }}/api/v1/contacts</code>
+   </p>
+</div>
+
+<h2>Исходящий webhook</h2>
+<div class="mb-3">
+   <p class="text-muted">
+      Мы стучимся в вашу CRM: начало звонка, конец, пропущенный и новый лид.
+      Пустой URL = выключено, ни одного запроса не уходит.
+   </p>
+   {% if is_admin %}
+   <form method="POST" action="{{ url_for('settings_bp.save_webhook') }}">
+      <div class="mb-2">
+         <label class="form-label" for="hook_url">Webhook URL</label>
+         <input class="form-control" id="hook_url" name="url" type="url"
+                maxlength="500" placeholder="https://crm.example.com/inbound"
+                value="{{ webhook.url }}">
+      </div>
+      <div class="d-flex flex-wrap gap-3 mb-2">
+         <div class="form-check">
+            <input class="form-check-input" type="checkbox" id="ev_start" name="ev_start"
+                   {% if webhook.ev_start %}checked{% endif %}>
+            <label class="form-check-label" for="ev_start">начало звонка</label>
+         </div>
+         <div class="form-check">
+            <input class="form-check-input" type="checkbox" id="ev_end" name="ev_end"
+                   {% if webhook.ev_end %}checked{% endif %}>
+            <label class="form-check-label" for="ev_end">конец звонка</label>
+         </div>
+         <div class="form-check">
+            <input class="form-check-input" type="checkbox" id="ev_missed" name="ev_missed"
+                   {% if webhook.ev_missed %}checked{% endif %}>
+            <label class="form-check-label" for="ev_missed">пропущенный</label>
+         </div>
+         <div class="form-check">
+            <input class="form-check-input" type="checkbox" id="ev_lead" name="ev_lead"
+                   {% if webhook.ev_lead %}checked{% endif %}>
+            <label class="form-check-label" for="ev_lead">новый лид</label>
+         </div>
+      </div>
+      <button type="submit" class="btn btn-primary">Сохранить</button>
+   </form>
+   {% else %}
+   <p class="small text-muted">Менять webhook может только администратор компании.</p>
+   {% endif %}
+</div>
+
 <h2>Сервисы</h2>
 <div class="mb-3">
    {% if overall == 'ok' %}

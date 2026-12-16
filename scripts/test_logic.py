@@ -277,7 +277,6 @@ eq('tenant без строки в tenant_webhook -> POST не слан', len(_po
 # Проверка дешёвая и не требует ни Docker, ни БД.
 import ast
 import re
-import subprocess
 
 
 def _module_names(tree):
@@ -328,14 +327,19 @@ for rel, src in _service_sources():
 eq('нет импорта, затенённого своим def/class/присваиванием', shadowed, [])
 
 # Самопроверка детектора. Проверка, которая не умеет краснеть, и есть ложная
-# зелёность — поэтому на исторической версии того же файла она обязана найти.
-_head = subprocess.run(
-    ['git', '--no-pager', 'show', 'HEAD:services/app/pages/call_log.py'],
-    cwd=ROOT, capture_output=True)
-_head_src = _head.stdout.decode('utf-8', 'replace')
-eq('детектор находит затенение в исторической версии (не всегда зелёный)',
-   _module_names(ast.parse(_head_src))[0] &
-   _module_names(ast.parse(_head_src))[1], {'tenant_filter'})
+# зелёность, поэтому детектор прогоняется на заведомо сломанном образце.
+# Образец синтетический, а не «возьми из истории»: тот же HEAD через час после
+# фикса уже ничего не содержит, и проверка молча стала бы вечной ложью.
+_BROKEN = '''
+from pages.auth import tenant_filter
+
+
+def tenant_filter(query):
+    return tenant_filter(query, Call.tenant_id)
+'''
+eq('детектор находит затенение на заведомо сломанном образце',
+   _module_names(ast.parse(_BROKEN))[0] & _module_names(ast.parse(_BROKEN))[1],
+   {'tenant_filter'})
 
 
 def _sql_columns(sql, table):
@@ -421,6 +425,35 @@ for cls in _model_classes:
                       - {'updated_at'}):
         invented.append(f'{table}.{col}')
 eq('модель не выдумывает колонок, которых нет в схеме', invented, [])
+
+# 3) Шаблоны. Ошибка Jinja — это 500 на экране, а не ошибка сборки: контейнер
+#    соберётся, сервис станет healthy, а страница упадёт при первом открытии.
+#    Разбираем все шаблоны консоли и проверяем, что extends ссылается на файл,
+#    который действительно лежит в template-каталоге.
+from jinja2 import Environment, FileSystemLoader
+
+_tpl_root = os.path.join(ROOT, 'services', 'app', 'templates')
+_env = Environment(loader=FileSystemLoader(_tpl_root))
+broken_tpl, missing_parent = [], []
+for dirpath, _dirs, filenames in os.walk(_tpl_root):
+    for fn in sorted(filenames):
+        if not fn.endswith('.html'):
+            continue
+        fp = os.path.join(dirpath, fn)
+        rel = os.path.relpath(fp, _tpl_root).replace(os.sep, '/')
+        src = open(fp, encoding='utf-8').read()
+        try:
+            _env.parse(src, filename=rel)
+        except Exception as exc:
+            broken_tpl.append(f'{rel}: {exc}')
+            continue
+        parent = re.search(r"{%\s*extends\s+['\"]([^'\"]+)['\"]", src)
+        if parent and not os.path.exists(
+                os.path.join(_tpl_root, parent.group(1))):
+            missing_parent.append(f'{rel} -> {parent.group(1)}')
+
+eq('все шаблоны консоли разбираются', broken_tpl, [])
+eq('extends ссылается на существующий шаблон', missing_parent, [])
 
 print(f'\nПРОБЛЕМ: {fail}')
 sys.exit(1 if fail else 0)
