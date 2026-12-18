@@ -37,7 +37,7 @@ DB_PORT = int(os.getenv('DB_PORT', '3306'))
 HEARTBEAT_SERVICES = [
     'app_ami', 'app_call', 'app_db', 'app_new_call',
     'app_snd_trns', 'app_rcv_trns', 'app_summary', 'app_client',
-    'app_signup',
+    'app_signup', 'app_call_out',
 ]
 
 INFRA_SERVICES = ['mariadb', 'redis', 'asterisk', 'rabbitmq']
@@ -127,7 +127,7 @@ def build_status():
             hb = json.loads(raw)
         except ValueError:
             hb = None
-        # Проверка на месте, а не «починим всех писателей»: heartbeat пишет 9
+        # Проверка на месте, а не «починим всех писателей»: heartbeat пишет 10
         # независимых сервисов, и один payload без 'status' ронял весь /health
         # в KeyError -> HTTP 500. Мониторинг не имеет права падать из-за
         # соседнего сервиса — это ровно то, для чего его и делают.

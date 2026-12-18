@@ -65,7 +65,7 @@ reload-check: ## приёмка ТЗ п.12: сколько reload случило
 check-schema: ## модели app_client против схемы initdb (без Docker, локально)
 	python scripts/check_schema.py
 
-test: ## логика app_signup/app_ami без Docker (slug, валидатор, резолв tenant)
+test: ## статика: логика app_signup/app_ami + гейты по экранам консоли (без Docker)
 	python scripts/test_logic.py
 
 check-templates: ## синтаксис Jinja2-шаблонов консоли и signup (без Flask)

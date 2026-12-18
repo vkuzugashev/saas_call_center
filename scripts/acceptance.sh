@@ -132,8 +132,13 @@ ast "pjsip show registrations" | grep -q "${T1}" \
 head_ "3. Chrome без расширений: внутренний и городской звонок"
 warn "MANUAL: войти в консоль, позвонить 2001->2002 и на DID компании."
 warn "MANUAL: входящий должен держаться в очереди >= timeout (30/60/120)."
-echo "$ep" | grep -Eq "Direct Media *: *no" && ok "direct_media=no для WebRTC" \
-                                           || warn "direct_media не no — медиа может не подняться"
+# Тот же класс ложных провалов, что и строки 102/117: Asterisk печатает параметры
+# endpoint-а таблицей вида «direct_media : false», а не «Direct Media: no».
+# Прежний шаблон не матчился никогда, и экран врал про проблему при корректной
+# настройке (проверено на живом acme-test-2001: direct_media : false).
+echo "$ep" | grep -Eq '^[[:space:]]*direct_media[[:space:]]*:[[:space:]]*(no|false)[[:space:]]*$' \
+  && ok "direct_media=no для WebRTC" \
+  || warn "direct_media не no — медиа может не подняться"
 
 # ---------------------------------------------------------------------------
 head_ "4. Приветствие 800 КБ играет через 10 сек"
@@ -258,6 +263,26 @@ else
                       || bad "/health вернул $code вместо 503 при мёртвом app_ami"
 fi
 $COMPOSE up -d app_ami >/dev/null 2>&1
+
+# Проверка на ложную зелёность самого мониторинга. Сервис может писать heartbeat,
+# но отсутствовать в HEARTBEAT_SERVICES — тогда экран «Состояние сервисов»
+# (ТЗ п.4) о нём просто молчит, и его падение не замечает никто. Так и вышло с
+# app_call_out: ключ в Redis появился, список — нет, и приёмка на это не
+# реагировала, потому что сверялась только с app_ami.
+declared=$(sed -n '/^HEARTBEAT_SERVICES = \[/,/^\]/p' services/app/pages/health.py \
+           | grep -oE "'[a-z_]+'" | tr -d "'" | sort -u)
+writing=$(docker exec scc-redis redis-cli --raw keys 'scc:health:*' \
+          | sed 's|.*/||; s|scc:health:||' | tr -d '\r' | grep -vE '^[[:space:]]*$' | sort -u)
+if [ -z "$writing" ]; then
+  bad "в Redis нет ни одного scc:health:* — проверку полноты списка провести нельзя"
+elif [ -z "$declared" ]; then
+  bad "HEARTBEAT_SERVICES не читается из health.py — проверка сошла на нет"
+else
+  missing=$(comm -13 <(printf '%s\n' "$declared") <(printf '%s\n' "$writing"))
+  [ -z "$missing" ] \
+    && ok "каждый пишущий heartbeat сервис виден консоли ($(printf '%s\n' "$writing" | grep -c .))" \
+    || bad "пишут heartbeat, но не перечислены в /health: $(echo $missing)"
+fi
 
 # ---------------------------------------------------------------------------
 head_ "11. service_control.py / app_pm / build_users.py отсутствуют в git"
