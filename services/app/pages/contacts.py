@@ -7,7 +7,7 @@ import tempfile
 from flask import Blueprint, current_app, flash, make_response, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
 from sqlalchemy import or_
-from models.model import get_db, Contact
+from models.model import get_db, Contact, TenantExtension
 from pages.auth import tenant_filter
 from pages.csvout import contacts_csv
 from pages.api import CONTACT_TYPES
@@ -42,6 +42,7 @@ def scoped(query):
 def contacts():
     search = request.args.get('search')
     ctype = request.args.get('contact_type') or None
+    tid = tenant_id()
 
     with get_session() as session:
         query = scoped(session.query(Contact))
@@ -57,9 +58,19 @@ def contacts():
         if ctype in CONTACT_TYPES:
             query = query.filter(Contact.contact_type == ctype)
         result = query.all()
+        # Номера, с которых разрешён click-to-call: только внутренние номера
+        # своей компании. Список отдаётся сервером, а не собирается в браузере,
+        # иначе «выбери любой номер» превратилось бы в подстановку чужого
+        # endpoint-а прямо в запросе.
+        exts = (session.query(TenantExtension)
+                .filter(TenantExtension.tenant_id == tid,
+                        TenantExtension.is_trunk == 0)
+                .order_by(TenantExtension.exten).all()) if tid else []
 
     return render_template('contacts.html', contacts=result, search=search,
                            contact_type=ctype, types=CONTACT_TYPES,
+                           extensions=[{'exten': e.exten, 'fio': e.fio}
+                                       for e in exts],
                            modules=current_app.config['modules'])
 
 

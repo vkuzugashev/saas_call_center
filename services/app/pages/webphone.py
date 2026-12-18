@@ -45,7 +45,7 @@ def tenant_id():
 @login_required
 def webphone():
     tid = tenant_id()
-    with get_db() as session:
+    with next(get_db()) as session:
         rows = (session.query(TenantExtension)
                 .filter(TenantExtension.tenant_id == tid,
                         TenantExtension.is_trunk == 0,
@@ -80,7 +80,7 @@ def credentials(exten):
     if not bool(getattr(current_user, 'is_admin', 0)):
         return jsonify({'error': 'учётку показывает только администратор'}), 403
 
-    with get_db() as session:
+    with next(get_db()) as session:
         # Фильтр по tenant_id в запросе, а не в JS (ТЗ п.7): иначе подбором
         # exten можно было бы выгрузить пароль чужой компании.
         row = (session.query(TenantExtension)

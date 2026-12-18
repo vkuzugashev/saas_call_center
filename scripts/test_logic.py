@@ -326,6 +326,106 @@ for rel, src in _service_sources():
         shadowed.append(f'{rel}: {name}')
 eq('нет импорта, затенённого своим def/class/присваиванием', shadowed, [])
 
+# get_db() — генератор, контекст-менеджера из него никто не делал. `with
+# get_db() as session:` падает TypeError на первом обращении, и падал в шести
+# местах уже закоммиченного кода: экраны «Транки», «Входящий звонок» и
+# «Веб-телефон» отвечали 500, а приёмка туда не заходила никогда.
+bad_ctx = []
+for rel, src in _service_sources():
+    for lineno, line in enumerate(src.splitlines(), 1):
+        if line.lstrip().startswith('#'):
+            continue
+        if re.search(r'(?<!next\()with get_db\(\) as ', line):
+            bad_ctx.append(f'{rel}:{lineno}')
+eq('нет `with get_db()` (генератор не контекст-менеджер)', bad_ctx, [])
+
+# 1c) Обращение к атрибуту ORM-объекта вне блока его сессии.
+#     Session.close() выбрасывает экземпляры из сессии. Дальнейшее чтение
+#     погасшего после commit атрибута — DetachedInstanceError (так падал
+#     /trunks/add), а запись в detach-нутый объект и commit — молчаливая потеря
+#     данных: экран рапортовал «успешно отредактировано», показывая новое имя из
+#     памяти процесса, пока в базе оставалось старое (проверено живьём на
+#     /call_categories/edit). Ни 500, ни исключения — только потери.
+detached = []
+for rel, src in _service_sources():
+    if not rel.startswith(os.path.join('services', 'app', 'pages')):
+        continue
+    tree = ast.parse(src)
+    for fn in [n for n in ast.walk(tree)
+               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        scopes = []
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.With):
+                continue
+            for item in node.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    name = item.optional_vars.id
+                    body = ast.dump(ast.Module(body=node.body, type_ignores=[]))
+                    if f"id='{name}'" in body:
+                        scopes.append((name, node.body[0].lineno,
+                                       node.body[-1].end_lineno))
+        orm = set()
+        for node in ast.walk(fn):
+            if not getattr(node, 'lineno', 0) or not scopes:
+                continue
+            if not any(a <= node.lineno <= b for _, a, b in scopes):
+                continue
+            if isinstance(node, ast.Assign):
+                src_dump = ast.dump(node.value)
+                if any(f"id='{n}'" in src_dump for n, _, _ in scopes) and any(
+                        c in src_dump for c in
+                        ("attr='query'", "attr='get'", "attr='scalar'",
+                         "attr='first'", "attr='all'")):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            orm.add(t.id)
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                if any(f"id='{n}'" in ast.dump(node.iter) for n, _, _ in scopes):
+                    orm.add(node.target.id)
+        # Переменные, полученные ИЗ orm-списка, наследуют его природу: `for e in
+        # exts` и `[e.exten for e in exts]` дают тот же detach-нутый объект. Без
+        # этого гейт не видит обращений в comprehension — а именно так читается
+        # список номеров для click-to-call.
+        changed = True
+        while changed:
+            changed = False
+            for node in ast.walk(fn):
+                tgt = it = None
+                if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                    tgt, it = node.target.id, node.iter
+                elif (isinstance(node, ast.comprehension)
+                        and isinstance(node.target, ast.Name)):
+                    tgt, it = node.target.id, node.iter
+                if (tgt and tgt not in orm and isinstance(it, ast.Name)
+                        and it.id in orm):
+                    orm.add(tgt)
+                    changed = True
+        # commit гасит все атрибуты (expire_on_commit=True), и чтение после
+        # закрытия блока даёт DetachedInstanceError. Без commit значения остаются
+        # загруженными в объекте, и чтение снаружи безопасно — помечать такое
+        # ошибкой означало бы завалить приёмку ложняками. Запись же опасна всегда:
+        # detach-нутый объект не состоит в сессии, commit его не увидит, и
+        # правка потеряется молча (так и было с категориями).
+        has_commit = any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == 'commit' and isinstance(n.func.value, ast.Name)
+            and n.func.value.id in [s[0] for s in scopes]
+            and any(a <= n.lineno <= b for _, a, b in scopes)
+            for n in ast.walk(fn))
+        for node in ast.walk(fn):
+            if (isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in orm
+                    and not any(a <= node.lineno <= b for _, a, b in scopes)):
+                if isinstance(node.ctx, ast.Store):
+                    detached.append(f'{rel}:{node.lineno} ЗАПИСЬ в '
+                                    f'{node.value.id}.{node.attr} вне сессии')
+                elif has_commit:
+                    detached.append(f'{rel}:{node.lineno} чтение '
+                                    f'{node.value.id}.{node.attr} после commit '
+                                    f'вне сессии')
+eq('нет обращений к ORM-объектам вне блока их сессии', detached, [])
+
 # Самопроверка детектора. Проверка, которая не умеет краснеть, и есть ложная
 # зелёность, поэтому детектор прогоняется на заведомо сломанном образце.
 # Образец синтетический, а не «возьми из истории»: тот же HEAD через час после
@@ -360,13 +460,26 @@ def _sql_columns(sql, table):
 
 
 def _class_columns(tree, cls):
-    """Имена колонок класса вместе с наследуемыми от Base (updated_at)."""
+    """Имена колонок класса + колонок базового класса, только если он Base.
+
+    AsteriskBase и LogBase updated_at не дают: у ps_* её нет в схеме, и
+    раздавать её «на всякий случай» означало бы пропускать опечатку в этом имени.
+    """
     cols = set()
+    bases = set()
     for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name in ('Base', cls):
+        if isinstance(node, ast.ClassDef) and node.name == cls:
+            bases = {getattr(b, 'id', None) for b in node.bases}
             for st in node.body:
                 if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
                     cols.add(st.target.id)
+    if 'Base' in bases:
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == 'Base':
+                for st in node.body:
+                    if (isinstance(st, ast.AnnAssign)
+                            and isinstance(st.target, ast.Name)):
+                        cols.add(st.target.id)
     return cols
 
 
@@ -409,10 +522,28 @@ for cls, attrs in sorted(used.items()):
         dangling.append(f'{cls}.{attr}')
 eq('страницы не обращаются к колонке, которой нет в модели', dangling, [])
 
+# 1b) Конструктор модели с именованным аргументом, которого в модели нет.
+#     Так падал экран «Транки»: PJSIPAor(default_expiration=120) — колонка есть
+#     в схеме Asterisk и её пишет app_signup, но в классе её не объявили, и
+#     SQLAlchemy кидает TypeError ещё до обращения к базе. Атрибуты класса
+#     проверялись выше, а конструктор — нет.
+ctor_bad = []
+for rel, src in _service_sources():
+    if not rel.startswith(os.path.join('services', 'app', 'pages')):
+        continue
+    for node in ast.walk(ast.parse(src)):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in _model_classes):
+            cols = _class_columns(_model_tree, node.func.id)
+            for kw in node.keywords:
+                if kw.arg and kw.arg not in cols:
+                    ctor_bad.append(f'{rel}:{node.lineno} {node.func.id}({kw.arg})')
+eq('конструкторы моделей не используют не объявленных колонок', ctor_bad, [])
+
 # 2) Обратное: всё, что модель объявляет, обязано быть в схеме. Опечатка в
 #    имени колонки иначе всплывёт как 500 на первом же запросе к таблице.
-#    updated_at выправлена из проверки: её даёт Base, а в CREATE TABLE её может
-#    не быть у таблиц, которые создаёт initdb в другой формулировке.
+#    updated_at из исключения убрана: её даёт только Base, а AsteriskBase и
+#    LogBase — нет, так что ложных срабатываний ждать неоткуда.
 _saas = open(os.path.join(ROOT, 'services', 'mariadb', 'initdb',
                           '02-saas.sql'), encoding='utf-8').read()
 invented = []
@@ -421,8 +552,7 @@ for cls in _model_classes:
     schema = _sql_columns(_saas, table)
     if schema is None:
         continue      # таблица не из 02-saas.sql: схема Asterisk, users и т.п.
-    for col in sorted(_class_columns(_model_tree, cls) - set(schema)
-                      - {'updated_at'}):
+    for col in sorted(_class_columns(_model_tree, cls) - set(schema)):
         invented.append(f'{table}.{col}')
 eq('модель не выдумывает колонок, которых нет в схеме', invented, [])
 

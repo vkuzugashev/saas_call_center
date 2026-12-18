@@ -24,7 +24,16 @@
       </select>
       <button type="submit" class="btn btn-primary">Применить</button>
    </form>
-   <div>
+   <div class="d-flex align-items-center gap-2">
+      <label class="form-label mb-0 small text-muted" for="callout-exten">звонить с</label>
+      <select id="callout-exten" class="form-select form-select-sm" style="width:auto">
+         {% for e in extensions %}
+            <option value="{{ e.exten }}">{{ e.exten }}{% if e.fio %} — {{ e.fio }}{% endif %}</option>
+         {% else %}
+            <option value="">нет номеров</option>
+         {% endfor %}
+      </select>
+      <span id="callout-status" class="small"></span>
       <a href="{{ url_for('contacts_bp.upload_contacts') }}" class="btn btn-outline-primary">Загрузить CSV</a>
       <a href="{{ url_for('contacts_bp.download_contacts', search=search or '', contact_type=contact_type or '') }}"
          class="btn btn-primary">Выгрузить контакты (CSV)</a>
@@ -63,6 +72,8 @@
            <td class="small">{{ contact.email or '' }}</td>
            <td class="small">{{ contact.tags or '' }}</td>
            <td>
+               <button type="button" class="btn btn-success btn-sm call-btn"
+                       data-phone="{{ contact.phone }}" data-name="{{ contact.name }}">Позвонить</button>
                <a href="{{ url_for('contacts_bp.edit_contact', id=contact.id) }}" class="btn btn-primary btn-sm">Изменить</a>
                <a href="{{ url_for('contacts_bp.delete_contact', id=contact.id) }}" class="btn btn-outline-danger btn-sm">Удалить</a>
            </td>
@@ -73,4 +84,39 @@
        {% endfor %}
    </tbody>
 </table>
+{% endblock %}
+
+{% block script %}
+<script>
+  // Click-to-call: браузер дёргает консоль, консоль — app_call_out. Секрета
+  // AMI в браузере нет и быть не должно, поэтому кнопка не «звонит сама», а
+  // просит сервер, который знает, чья это компания и какой у неё транк.
+  document.querySelectorAll('.call-btn').forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+      const exten = document.getElementById('callout-exten').value;
+      const status = document.getElementById('callout-status');
+      const phone = btn.dataset.phone;
+      if (!exten) {
+        status.textContent = 'нет номера, с которого можно звонить';
+        return;
+      }
+      btn.disabled = true;
+      status.textContent = 'звоню ' + phone + '...';
+      try {
+        const r = await fetch('{{ url_for("callout_bp.callout") }}', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({exten: exten, number: phone})
+        });
+        const j = await r.json();
+        status.textContent = r.ok ? ('соединяем: ' + phone)
+                                  : (j.error || ('отказ (' + r.status + ')'));
+      } catch (e) {
+        status.textContent = 'сервер недоступен: ' + e;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+</script>
 {% endblock %}

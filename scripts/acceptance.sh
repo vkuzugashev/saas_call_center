@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Приёмка по ТЗ п.11 и п.19-п.20 — 20 пунктов. Без любого из них работа не сдаётся.
+# Приёмка по ТЗ п.11 и п.19-п.20 — 21 пункт. Без любого из них работа не сдаётся.
 #
 # Запуск:  bash scripts/acceptance.sh
 # Нужно:  поднятый стек (make up) и доступ к HTTP консоли.
 #
-# Пункты 13-19 делегированы scripts/accept_api.py и scripts/accept_webhook.py:
-# у проверки «ручка отвечает 401 до SQL» не должно быть двух реализаций.
+# Пункты 13-19 и 21 делегированы scripts/accept_api.py, scripts/accept_webhook.py
+# и scripts/accept_callout.py: у проверки «ручка отвечает 401 до SQL» не должно
+# быть двух реализаций, расходящихся при первом же изменении.
 #
 # Проверяется SQL-запросами, HTTP и CLI Asterisk, а не «на глазком»: пункты 1, 2,
 # 8, 12 сформулированы так, что визуальная проверка их не доказывает. Пункт,
@@ -95,8 +96,12 @@ fi
 sleep 30
 
 ep=$(ast "pjsip show endpoint ${T1}-2001" 2>&1)
-echo "$ep" | grep -qi "Endpoint: ${T1}-2001" && ok "endpoint виден Asterisk" \
-                                             || bad "endpoint ${T1}-2001 не найден"
+# Двойной (и больше) пробел после «Endpoint:» — это не опечатка: Asterisk ровняет
+# вывод по колонкам. Одиночный пробел в шаблоне давал ложный провал на полностью
+# исправном стенде (endpoint существовал и в БД, и в pjsip).
+echo "$ep" | grep -Eqi "Endpoint:[[:space:]]+${T1}-2001" \
+  && ok "endpoint виден Asterisk" \
+  || bad "endpoint ${T1}-2001 не найден"
 
 
 # ОТСТУПЛЕНИЕ ОТ ТЗ (задокументировано в tasks/task1.md): по варианту
@@ -104,8 +109,17 @@ echo "$ep" | grep -qi "Endpoint: ${T1}-2001" && ok "endpoint виден Asterisk
 # tenant-internal, принадлежность определяется по каналу. Требование
 # «Context непустой» сохранено: пустой Context = endpoint без context=,
 # и изоляция недели 1 ломается молча.
-echo "$ep" | grep -Eq "Context:.*[^ ]" && ok "Context непустой" \
-                                       || bad "Context пустой -> изоляция сломана молча"
+#
+# Вывод `pjsip show endpoint` НЕ содержит строки «Context:» — контекст лежит в
+# таблице параметров в виде «context : tenant-internal». Прежний шаблон искал
+# заголовок и потому врал, что изоляция сломана. Проверяем параметр и заодно
+# tenantid: именно он привязывает канал к компании.
+echo "$ep" | grep -Eq '^[[:space:]]*context[[:space:]]*:[[:space:]]*[^[:space:]]' \
+  && ok "Context непустой" \
+  || bad "Context пустой -> изоляция сломана молча"
+echo "$ep" | grep -Eq "^[[:space:]]*tenantid[[:space:]]*:[[:space:]]*${T1}[[:space:]]*$" \
+  && ok "endpoint помечен своей компанией (tenantid=${T1})" \
+  || bad "tenantid не проставлен — изоляция по каналу не работает"
 
 aors=$(ast "pjsip show aors" 2>&1 | grep -c "${T1}" || true)
 [ "${aors:-0}" -ge 1 ] && ok "aor компании существует" || bad "aor не создан"
@@ -170,8 +184,16 @@ done_n=$(q "SELECT COUNT(*) FROM call_transcriptions WHERE summary IS NOT NULL")
 pend_n=$(q "SELECT COUNT(*) FROM call_transcriptions
             WHERE summary IS NULL AND text IS NOT NULL")
 echo "  summary готово: ${done_n}, ждут: ${pend_n}"
-[ "${done_n:-0}" -ge 1 ] && ok "summary пишутся в call_transcriptions" \
-                         || bad "summary нет ни одного"
+# Разделяем «воркер не справляется» и «работать не с чем». Транскрипции появляются
+# только когда внешний SPEECH реально отдал текст; на стенде без него таблица пуста,
+# и требовать от app_summary результата нельзя — но и зелёным это считать нельзя.
+if [ "${done_n:-0}" -ge 1 ]; then
+  ok "summary пишутся в call_transcriptions"
+elif [ "${pend_n:-0}" -gt 0 ]; then
+  bad "есть ${pend_n} транскрипций без summary — app_summary их не обрабатывает"
+else
+  warn "summary не проверены: нет ни одной транскрипции (нужен внешний SPEECH)"
+fi
 
 rs=$(docker inspect -f '{{.RestartCount}}' scc-app_rcv_trns 2>/dev/null || echo '?')
 [ "$rs" = "0" ] && ok "app_rcv_trns: 0 рестартов" \
@@ -215,12 +237,26 @@ head_ "9. compose down && up -d — выполняется последним, �
 
 # ---------------------------------------------------------------------------
 head_ "10. kill app_ami -> /health показывает degraded/down, не ok"
-$COMPOSE kill app_ami >/dev/null 2>&1
-sleep 35
-health=$(curl -s --max-time 10 http://localhost:5000/health || echo '{}')
-echo "$health" | grep -Eq '"app_ami"[^}]*"(down|degraded)"' \
-  && ok "app_ami показан как down/degraded" \
-  || bad "/health врёт: процесс убит, статус не изменился (проверяется процесс, а не AMI)"
+# Ошибка убийства не глотается: если kill не прошёл, то «статус не изменился» —
+# это не вывод про /health, а про то, что стенд не был подготовлен.
+if ! $COMPOSE kill app_ami >/dev/null 2>&1; then
+  bad "не удалось остановить app_ami — пункт 10 не подготовлен"
+else
+  sleep 35
+  health=$(curl -s --max-time 10 http://localhost:5000/health || echo '{}')
+  # jsonify печатает JSON с переносами: «"app_ami": {» и «"status": "down"» —
+  # РАЗНЫЕ строки, а grep сопоставляет внутри строки. Без склейки проверка
+  # давала ложный провал на полностью исправном мониторинге.
+  flat=$(printf '%s' "$health" | tr -d ' \n\t')
+  echo "$flat" | grep -Eq '"app_ami":\{[^}]*"status":"(down|degraded)"' \
+    && ok "app_ami показан как down/degraded" \
+    || bad "/health врёт: процесс убит, статус не изменился (проверяется процесс, а не AMI)"
+  # Код 503 — это то, на что реагирует внешний мониторинг; «down» внутри тела при
+  # ответе 200 сигнализацию не поднимет.
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost:5000/health)
+  [ "$code" = "503" ] && ok "деградация отдаётся кодом 503" \
+                      || bad "/health вернул $code вместо 503 при мёртвом app_ami"
+fi
 $COMPOSE up -d app_ami >/dev/null 2>&1
 
 # ---------------------------------------------------------------------------
@@ -254,7 +290,17 @@ head_ "12. Пять операций -> ноль reload за 60 сек"
 reload_count() {
   docker exec scc-redis redis-cli get scc:health:app_ami | sed -n 's/.*"reloads": *\([0-9][0-9]*\).*/\1/p' | tail -1
 }
-before=$(reload_count)
+# Пункт 10 перед этим убивает app_ami и поднимает его заново, а heartbeat-ключ
+# service пишет не мгновенно (свой интервал + start_period). Снимать базовое
+# значение в тот же момент — значит гарантированно прочитать пустое, и тогда
+# падают оба сравнения ниже, хотя к reload это отношения не имеет. Ждём число,
+# но не дольше пары минут: вечное ожидание превратило бы провал в зависание.
+before=''
+for _i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  before=$(reload_count)
+  echo "$before" | grep -Eq '^[0-9]+$' && break
+  sleep 10
+done
 # Пустое значение — не «ноль reload», а «мы ничего не измерили». Молча
 # подставлять 0 сюда нельзя: это ровно тот ложный зелёный, из-за которого
 # пункт и переписывали.
@@ -298,7 +344,11 @@ if grep -Eq '^\[[^g][^]]*\]' services/asterisk/conf/queues.conf 2>/dev/null; the
 else
   ok "queues.conf: только [general]"
 fi
-if grep -qi 'include' services/asterisk/conf/queues.conf 2>/dev/null; then
+# Активная директива в конфиге Asterisk — `#include` в начале строки; `;` начинает
+# комментарий. Прежний поиск по слову 'include' без учёта этого натыкался на
+# собственный комментарий в начале файла («Строка #include ... удалена») и врал,
+# что члены очереди вернулись в файл.
+if grep -Eq '^[[:space:]]*#include' services/asterisk/conf/queues.conf 2>/dev/null; then
   bad "queues.conf что-то включает — члены очереди снова в файле"
 else
   ok "queues.conf ничего не включает"
@@ -368,6 +418,22 @@ fi
 saved_missed=$(q "SELECT COUNT(*) FROM calls WHERE call_status='missed' AND call_end IS NULL")
 if [ "${missed:-0}" -gt 0 ]; then
   ok "пропущенный различим с ANSWER: ${saved_missed} из ${missed} без call_end"
+fi
+
+# ---------------------------------------------------------------------------
+head_ "21. Click-to-call: права на номер и недоступность сервиса извне (ТЗ п.8)"
+# Доказуемо без софтфона: права (чужой номер -> 403), валидация (мусор -> 400),
+# аноним -> 302, порт app_call_out наружу не опубликован, и AMI-действие принято.
+# Сам факт дозвона без зарегистрированного UA не проверяем — скрипт ставит это
+# в warn и пишет «не проверено», а не рисует зелёное.
+if command -v "$PY" >/dev/null 2>&1; then
+  if "$PY" scripts/accept_callout.py; then
+    ok "click-to-call: чужой номер 403, мусор 400, аноним 302, порт не опубликован"
+  else
+    bad "accept_callout.py провалился — см. вывод выше"
+  fi
+else
+  bad "python не найден: пункт 21 не проверен"
 fi
 
 # ---------------------------------------------------------------------------

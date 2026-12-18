@@ -29,6 +29,7 @@ from pages.inbound import inbound_bp
 from pages.trunks import trunks_bp
 from pages.webphone import webphone_bp
 from pages.api import api_bp
+from pages.callout import callout_bp
 
 from sqlalchemy.orm import Session
 
@@ -194,6 +195,7 @@ app.register_blueprint(inbound_bp)
 app.register_blueprint(trunks_bp)
 app.register_blueprint(webphone_bp)
 app.register_blueprint(api_bp)
+app.register_blueprint(callout_bp)
 
 
 def _heartbeat_loop():

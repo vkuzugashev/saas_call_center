@@ -118,6 +118,37 @@ services:
       - "8088:8088"
       - "8089:8089"
     volumes:
+      # Конфиги, которыми владеем МЫ, монтируются прямо из репозитория.
+      #
+      # Причина не в удобстве, а в найденном на живом стенде баге: базовый образ
+      # объявляет VOLUME /etc/asterisk, поэтому поверх него висит анонимный том,
+      # который ПЕРЕЖИВАЕТ пересоздание контейнера. ADD conf/... в Dockerfile
+      # после этого ничего не меняет: контейнер, собранный сегодня из образа с
+      # новым диалпланом, держал в /etc/asterisk файл четырёхдневной давности
+      # (проверено md5sum образа и контейнера). То есть любая правка
+      # services/asterisk/conf/ молча не применялась вообще.
+      #
+      # Читаемо, не на запись: из контейнера конфиг править нельзя, он должен
+      # приехать из git. Остальные файлы каталога (/etc/asterisk в целом) НЕ
+      # монтируются — их даёт базовый образ, и пустой каталог вместо них убрал бы
+      # asterisk.conf, logger.conf и прочие, без которых Asterisk не стартует.
+      #
+      # Проверено на Windows: после правки конфига на хосте `dialplan reload`
+      # первый раз подтянул СТАРОЕ содержимое (в выводе нумерация строк не
+      # совпадала с файлом), хотя md5 хоста и контейнера уже совпадали. Прежде
+      # чем делать выводы по reload — сверяйте md5sum файла внутри контейнера.
+      - ./asterisk/conf/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./asterisk/conf/func_odbc.conf:/etc/asterisk/func_odbc.conf:ro
+      - ./asterisk/conf/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./asterisk/conf/manager.conf:/etc/asterisk/manager.conf:ro
+      - ./asterisk/conf/modules.conf:/etc/asterisk/modules.conf:ro
+      - ./asterisk/conf/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk/conf/cdr.conf:/etc/asterisk/cdr.conf:ro
+      - ./asterisk/conf/http.conf:/etc/asterisk/http.conf:ro
+      - ./asterisk/conf/extconfig.conf:/etc/asterisk/extconfig.conf:ro
+      - ./asterisk/conf/sorcery.conf:/etc/asterisk/sorcery.conf:ro
+      - ./asterisk/conf/res_odbc.conf:/etc/asterisk/res_odbc.conf:ro
+      - ./asterisk/conf/queues.conf:/etc/asterisk/queues.conf:ro
       # Пароль БД не в образе и не в git: файл на хосте, сюда — только том.
       # `make env` создаёт его из services/asterisk/etc/odbc.ini.example.
       - ./asterisk/etc/odbc.ini:/etc/odbc.ini:ro
@@ -357,6 +388,36 @@ services:
       # фоновый поток, который жив и при мёртвой БД. /health проверяет именно
       # подключение (ТЗ п.4.5 — рабочий путь, не «процесс жив»).
       test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8890/health', timeout=5).status==200 else 1)\" || exit 1"]
+
+  # === Исходящий звонок по клику (ТЗ п.8, «разрыв 5») ===
+  app_call_out:
+    build:
+      context: ./app_call_out
+      dockerfile: Dockerfile
+    container_name: scc-app_call_out
+    environment:
+      SERVICE_NAME: app_call_out
+    env_file:
+      - ./.env
+    # Портов наружу нет намеренно: сервис ставит звонки за счёт клиента.
+    # Наружу его не видно, внутри сети доступ ограничен CALL_OUT_SECRET, и
+    # права на номер проверяются на бэкенде (ТЗ п.290).
+    depends_on:
+      asterisk:
+        condition: service_healthy
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      # /health, а не heartbeat-ключ: он отвечает 503, пока AMI не подключён и
+      # логин не прошёл. «Процесс жив» здесь ничего не доказывает.
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5079/health', timeout=5).status==200 else 1)\" || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 90s
 
 volumes:
   mariadb_data:

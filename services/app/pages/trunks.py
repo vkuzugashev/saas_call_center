@@ -42,7 +42,7 @@ def tenant_id():
 @admin_required
 def trunks():
     tid = tenant_id()
-    with get_db() as session:
+    with next(get_db()) as session:
         rows = (session.query(TenantExtension, TrunkProvider)
                 .join(TrunkProvider,
                       TenantExtension.provider_id == TrunkProvider.id)
@@ -87,7 +87,7 @@ def add_trunk():
     if not re.match(r'^\+?\d{7,15}$', did):
         errors.append('Городской номер — только цифры, 7-15 знаков.')
 
-    with get_db() as session:
+    with next(get_db()) as session:
         provider = session.get(TrunkProvider, provider_id) if provider_id else None
         if provider is None or not provider.active:
             errors.append('Такого провайдера в справочнике нет — добавьте его '
@@ -113,6 +113,12 @@ def add_trunk():
             return redirect(url_for('trunks_bp.trunks'))
 
         endpoint_id = f'trunk-{tid}-{did.lstrip("+")}'
+        # Имя провайдера вытаскиваем СЕЙЧАС, а не в flash ниже: commit гасит все
+        # атрибуты (expire_on_commit), а к моменту flash сессия уже закрыта, и
+        # обращение к provider.name даёт DetachedInstanceError. Транк при этом
+        # уже создан, поэтому экран падал 500 post-factum — ровно тот же класс
+        # бага, что был в settings._snapshot().
+        provider_name = provider.name
         session.add(TenantExtension(
             tenant_id=tid, exten=did[-5:], endpoint_id=endpoint_id,
             username=login, password=password[:16], callerid=did,
@@ -138,7 +144,7 @@ def add_trunk():
         session.commit()
         maps_changed('trunk_add')
 
-    flash(f'Транк {provider.name} добавлен, номер {did} закреплён за вами. '
+    flash(f'Транк {provider_name} добавлен, номер {did} закреплён за вами. '
           'Reload не требуется.', 'success')
     return redirect(url_for('trunks_bp.trunks'))
 
@@ -148,7 +154,7 @@ def add_trunk():
 @admin_required
 def delete_trunk(endpoint_id):
     tid = tenant_id()
-    with get_db() as session:
+    with next(get_db()) as session:
         row = (session.query(TenantExtension)
                .filter(TenantExtension.tenant_id == tid,
                        TenantExtension.endpoint_id == endpoint_id,

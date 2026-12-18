@@ -368,6 +368,10 @@ class PJSIPAor(AsteriskBase):
     qualify_frequency: Mapped[int] = mapped_column(default=60)
     remove_existing: Mapped[str] = mapped_column(String(20), default='yes')
     contact: Mapped[Optional[str]] = mapped_column(String(256))
+    # Колонка есть в схеме Asterisk (01-realtime-asterisk.sql) и её пишет
+    # app_signup прямым INSERT. В модели её не было, и экран «Транки» падал:
+    # PJSIPAor(default_expiration=120) -> TypeError, «invalid keyword argument».
+    default_expiration: Mapped[Optional[int]] = mapped_column(Integer)
 
 
 # Таблица pjsip_authentications

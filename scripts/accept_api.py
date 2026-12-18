@@ -121,7 +121,11 @@ r = s.post(CONSOLE + '/login', data={'username': email, 'password': PASSWORD},
            timeout=60, allow_redirects=True)
 check('вход в консоль под админом компании', '/login' not in r.url, r.url)
 
-for path in ('/settings', '/calls/log', '/contacts', '/report'):
+# /trunks, /inbound и /webphone годами отвечали 500: в них `with get_db()`
+# (генератор) использовался как контекст-менеджер. Приёмка туда не заходила,
+# поэтому список страниц — часть проверки, а не «открыть глазами».
+for path in ('/settings', '/calls/log', '/contacts', '/report',
+             '/trunks', '/inbound', '/webphone', '/users', '/call_categories'):
     rr = s.get(CONSOLE + path, timeout=60)
     check(f'экран консоли {path} отвечает 200', rr.status_code == 200, rr.status_code)
 
@@ -162,6 +166,47 @@ check('старый токен после ротации -> 401 (ТЗ п.20)', r
 r = s.get(CONSOLE + '/settings', timeout=60)
 check('перезагрузка настроек не выдаёт токен повторно',
       not re.search(JWT_RE, r.text), 'токен виден второй раз')
+
+# Правка категории молча терялась: with-блок закрывался после поиска, объект
+# становился detach-нутым, commit не писал ничего, а экран показывал «успешно
+# отредактировано» и новое имя из памяти процесса. 500 при этом нет ни одного.
+# Имена намеренно НЕ связаны как подстрока (cat_old + '-edit' сделало бы проверку
+# «старого имени больше нет» непроходимой по построению), и читается отдельный
+# GET: ответ редиректа содержит flash с новым именем, и «имя видно» ничего не
+# доказывало бы.
+token = secrets.token_hex(3)
+cat_old = f'Приёмка-{token}'
+cat_new = f'Правка-{token}'
+r = s.post(CONSOLE + '/call_categories', data={'name': cat_old}, timeout=60,
+           allow_redirects=True)
+check('категория создана экраном', cat_old in r.text, r.status_code)
+cid = None
+# Имя и ссылка правки лежат в РАЗНЫХ <td> одной <tr>, поэтому искать «в той же
+# строке текста» бессмысленно — разбиваем ответ на строки таблицы.
+for chunk in r.text.split('<tr'):
+    if cat_old in chunk:
+        m = re.search(r'/call_categories/edit/(\d+)', chunk)
+        if m:
+            cid = m.group(1)
+            break
+check('у созданной категории есть ссылка на правку', cid is not None, cid)
+if cid:
+    s.post(CONSOLE + f'/call_categories/edit/{cid}',
+           data={'newid': cid, 'name': cat_new}, timeout=60,
+           allow_redirects=True)
+    listed = s.get(CONSOLE + '/call_categories', timeout=60).text
+    check('правка категории реально записана в БД (не только в flash)',
+          cat_new in listed and cat_old not in listed,
+          f'новое видно: {cat_new in listed}, старое осталось: {cat_old in listed}')
+
+    # Мусор за собой убираем: приёмку запускают многократно, а справочник
+    # категорий общий для площадки — разрастаться он не должен.
+    s.post(CONSOLE + f'/call_categories/delete/{cid}', timeout=60,
+           allow_redirects=True)
+    after = s.get(CONSOLE + '/call_categories', timeout=60).text
+    check('тестовая категория удалена (за собой)',
+          cat_new not in after and cat_old not in after,
+          f'остатки: {cat_new in after or cat_old in after}')
 
 bad = [name for name, ok in results if not ok]
 print(f'ИТОГО проверок: {len(results)}, провалов: {len(bad)}')
