@@ -190,4 +190,7 @@ services/asterisk/certs/ca.key
 services/asterisk/certs/server.crt
 services/asterisk/certs/server.csr
 services/asterisk/certs/server.key
+# Промежуточный конфиг, который пишет scripts/gen_dev_cert.sh (CN/SAN в нём —
+# имена из DEV_HOST, то есть локальные, а не из репозитория).
+services/asterisk/certs/openssl.cnf
 

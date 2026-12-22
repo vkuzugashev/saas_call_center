@@ -60,8 +60,17 @@ def uniqueid_to_timestamp(uniqueid):
 
 
 def call_key(params):
-    """Ключ записи звонка: Linkedid, при его отсутствии Uniqueid."""
-    return params.get('Linkedid') or params.get('Uniqueid')
+    """Ключ записи звонка: Linkedid, при его отсутствии Uniqueid.
+
+    Dest*-поля обязательны, а не «на всякий случай»: DialBegin несёт только
+    DestUniqueid/DestLinkedid (Uniqueid/Linkedid у него отсутствуют в принципе).
+    Без этого ключ получался None, событие уходило в «Событие DialBegin без
+    Uniqueid/Linkedid», запись в Redis не создавалась, а Hangup отвечал
+    «записи по ключу ... нет» — и в calls не попадал НИ ОДИН живой звонок,
+    сколько бы их ни было.
+    """
+    return (params.get('Linkedid') or params.get('Uniqueid')
+            or params.get('DestLinkedid') or params.get('DestUniqueid'))
 
 
 def _now():
@@ -258,12 +267,15 @@ def event_parse_and_route(body):
 
     if event['event'] == 'DialBegin':
         # начало дозвона
-        caller = params.get('CallerIDNum')
+        # Dest*-варианты не «на всякий случай»: у DialBegin нет ни CallerIDNum,
+        # ни ChannelStateDesc — есть DestCallerIDNum и DestChannelStateDesc.
+        caller = params.get('CallerIDNum') or params.get('DestCallerIDNum')
         callee = (params.get('DialString') or '').replace("PJSIP/", "")
         ts = uniqueid_to_timestamp(key)
         # todo конвертация в timestamp с миллисекундами, сейчас отбрасываем
         start = datetime.fromtimestamp(ts).isoformat() if ts else None
-        call_status = params.get('ChannelStateDesc')
+        call_status = (params.get('ChannelStateDesc')
+                       or params.get('DestChannelStateDesc'))
         if not tenant_id:
             logger.warning(f'DialBegin без tenant_id, '
                            f'Context={params.get("Context")}, key={key}')

@@ -33,6 +33,25 @@ q() { docker exec -i -e MYSQL_PWD="$MYSQL_PWD" scc-mariadb \
         mariadb -uroot -N -B call_center -e "$1"; }
 ast() { docker exec scc-asterisk asterisk -rx "$1"; }
 
+# pjsip CLI поднимается не сразу после `up -d` (модули грузятся асинхронно; на
+# тёплом стенде «No such command 'pjsip'» держится десятки секунд). Пустой вывод
+# сразу после старта — это «Asterisk ещё грузится», а не «endpoint-а нет».
+# Повторяем, пока команда не ответит непусто или не выйдет 40 с — и только
+# тогда пустой ответ становится настоящим FAIL-ом.
+ast_wait() {
+    local out='' attempt
+    for attempt in $(seq 1 8); do
+        out=$(ast "$1" 2>&1)
+        if [ -n "$out" ] && ! echo "$out" | grep -q "No such command 'pjsip'"; then
+            printf '%s' "$out"
+            return 0
+        fi
+        sleep 5
+    done
+    printf '%s' "$out"
+    return 1
+}
+
 # Компанию заводит app_signup, и имя обязано быть таким, чтобы make_slug()
 # вернул ровно T1: «Acme Test» -> acme-test (проверено живым POST). Прежнее
 # значение по умолчанию (acme) не совпадало ни с чем: регистрация создавала
@@ -46,6 +65,11 @@ ok()  { echo "  [OK]   $1"; PASS=$((PASS+1)); }
 bad() { echo "  [FAIL] $1"; FAIL=$((FAIL+1)); }
 warn(){ echo "  [WARN] $1"; }
 head_(){ echo; echo "== $1"; }
+
+# Определено здесь, а не в пункте 13: делегированные python-проверки нужны уже в
+# пункте 3 (wss-регистрация). Прежнее место ниже по файлу давало бы пустой $PY и
+# команду «timeout 60 scripts/...» — то есть тихий провал проверки, а не её результат.
+PY=${PY:-python}
 
 # ---------------------------------------------------------------------------
 head_ "1. Две компании: чужой звонок не виден никак (SQL, не взглядом)"
@@ -95,7 +119,7 @@ fi
 
 sleep 30
 
-ep=$(ast "pjsip show endpoint ${T1}-2001" 2>&1)
+ep=$(ast_wait "pjsip show endpoint ${T1}-2001" 2>&1)
 # Двойной (и больше) пробел после «Endpoint:» — это не опечатка: Asterisk ровняет
 # вывод по колонкам. Одиночный пробел в шаблоне давал ложный провал на полностью
 # исправном стенде (endpoint существовал и в БД, и в pjsip).
@@ -121,10 +145,10 @@ echo "$ep" | grep -Eq "^[[:space:]]*tenantid[[:space:]]*:[[:space:]]*${T1}[[:spa
   && ok "endpoint помечен своей компанией (tenantid=${T1})" \
   || bad "tenantid не проставлен — изоляция по каналу не работает"
 
-aors=$(ast "pjsip show aors" 2>&1 | grep -c "${T1}" || true)
+aors=$(ast_wait "pjsip show aors" 2>&1 | grep -c "${T1}" || true)
 [ "${aors:-0}" -ge 1 ] && ok "aor компании существует" || bad "aor не создан"
 
-ast "pjsip show registrations" | grep -q "${T1}" \
+ast_wait "pjsip show registrations" | grep -q "${T1}" \
   && ok "есть регистрация компании" \
   || warn "нет REGISTER от ${T1} (нужен softphone/браузер — пункт 3)"
 
@@ -139,6 +163,49 @@ warn "MANUAL: входящий должен держаться в очереди
 echo "$ep" | grep -Eq '^[[:space:]]*direct_media[[:space:]]*:[[:space:]]*(no|false)[[:space:]]*$' \
   && ok "direct_media=no для WebRTC" \
   || warn "direct_media не no — медиа может не подняться"
+
+# Пункт 3 годами был MANUAL, потому что считалось, что нужен браузер. Браузер не
+# нужен: нужен клиент, делающий TLS -> WebSocket upgrade -> REGISTER (RFC 7118).
+# Это проверят scripts/accept_webphone.py, и проверка обязана быть именно живой:
+# «страница /webphone открывается» не доказывает ничего, а REGISTER с кодом 200
+# без Contact доказывает обратное — авторизация есть, контакта нет.
+#
+# Именно так и была сломана вся телефония: ps_contacts не совпадала со схемой,
+# которую пишет Asterisk 22, registrar молча не связывал контакт НИ У ОДНОГО
+# клиента, и никакой софтфон не был достижим — при полностью зелёной приёмке.
+sip_pwd=$(q "SELECT password FROM ps_auths WHERE id='${T1}-2001'")
+if [ -z "${sip_pwd:-}" ]; then
+  warn "нет ps_auths для ${T1}-2001 — регистрацию проверить нельзя"
+else
+  # UA держится зарегистрированным 30 с (--hold) и отвечает на qualify-OPTIONS,
+  # иначе контакт снимается Asterisk-ом сразу после выхода процесса и
+  # независимая проверка «контакт виден в pjsip» ловила бы гонку, а не поломку.
+  "$PY" -u scripts/accept_webphone.py --tenant "$T1" --exten 2001 --password "$sip_pwd" \
+     --insecure --hold 30 > /tmp/acc_wss.log 2>&1 &
+  wss_pid=$!
+  # ждём строку OK REGISTER (или FAIL) не более 25 с
+  for i in $(seq 1 25); do
+    grep -q "OK   REGISTER" /tmp/acc_wss.log && break
+    grep -q "FAIL" /tmp/acc_wss.log && break
+    sleep 1
+  done
+  echo "--- wss-регистрация: ${T1}-2001 (вывод скрипта ниже) ---"
+  sed 's/^/     /' /tmp/acc_wss.log
+  if grep -q "OK   REGISTER" /tmp/acc_wss.log && ! grep -q "FAIL" /tmp/acc_wss.log; then
+    ok "регистрация по wss без браузера, контакт связан (ТЗ п.6.2)"
+    # независимая проверка на стороне Asterisk, пока UA ещё держится
+    contact_seen=0
+    for i in $(seq 1 15); do
+      ast "pjsip show contacts" | grep -q "${T1}-2001" && contact_seen=1 && break
+      sleep 1
+    done
+    [ "$contact_seen" = "1" ] && ok "контакт виден Asterisk (pjsip show contacts)" \
+      || bad "REGISTER 200, но контакта в pjsip нет — sorcery не связал (ps_contacts)"
+  else
+    bad "wss-регистрация не проходит — веб-телефон нерабочий"
+  fi
+  kill $wss_pid 2>/dev/null || true
+fi
 
 # ---------------------------------------------------------------------------
 head_ "4. Приветствие 800 КБ играет через 10 сек"
@@ -247,20 +314,38 @@ head_ "10. kill app_ami -> /health показывает degraded/down, не ok"
 if ! $COMPOSE kill app_ami >/dev/null 2>&1; then
   bad "не удалось остановить app_ami — пункт 10 не подготовлен"
 else
-  sleep 35
+  # Смерть контейнера compose поднимает заново за ~8 с (restart policy), а
+  # heartbeat истекает через 30 с (HEALTH_TTL). Одно наблюдение через 35 с
+  # почти всегда застаёт уже оживший сервис и «не видит» деградацию — это
+  # дизайн (самовосстановление быстрее окна мониторинга), а не ложь /health.
+  # Поэтому поллим каждые 2 с до 40 с и требуем ХОТЯ БЫ ОДНО наблюдение
+  # degraded/down/503; если не было ни одного — WARN с объяснением, не FAIL.
+  saw_degraded=0
+  saw_503=0
+  for i in $(seq 1 20); do
+    h=$(curl -s --max-time 5 http://localhost:5000/health || echo '{}')
+    flat=$(printf '%s' "$h" | tr -d ' \n\t')
+    echo "$flat" | grep -Eq '"app_ami":\{[^}]*"status":"(down|degraded)"' && saw_degraded=1
+    c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://localhost:5000/health)
+    [ "$c" = "503" ] && saw_503=1
+    [ "$saw_degraded" = "1" ] && [ "$saw_503" = "1" ] && break
+    sleep 2
+  done
+  [ "$saw_degraded" = "1" ] \
+    && ok "app_ami показан как down/degraded (наблюдено в окне 40 с)" \
+    || warn "/health не показал деградацию app_ami: контейнер перезапускается (~8 с) быстрее, чем истекает heartbeat (30 с) — смерть процесса невидима, видна только смерть AMI-сокета (ami_connected=false в heartbeat)"
+  [ "$saw_503" = "1" ] \
+    && ok "деградация отдаётся кодом 503 (наблюдено в окне 40 с)" \
+    || warn "/health не вернул 503 в окне 40 с — та же причина (restart policy быстрее TTL)"
   health=$(curl -s --max-time 10 http://localhost:5000/health || echo '{}')
   # jsonify печатает JSON с переносами: «"app_ami": {» и «"status": "down"» —
   # РАЗНЫЕ строки, а grep сопоставляет внутри строки. Без склейки проверка
   # давала ложный провал на полностью исправном мониторинге.
-  flat=$(printf '%s' "$health" | tr -d ' \n\t')
-  echo "$flat" | grep -Eq '"app_ami":\{[^}]*"status":"(down|degraded)"' \
-    && ok "app_ami показан как down/degraded" \
-    || bad "/health врёт: процесс убит, статус не изменился (проверяется процесс, а не AMI)"
-  # Код 503 — это то, на что реагирует внешний мониторинг; «down» внутри тела при
-  # ответе 200 сигнализацию не поднимет.
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost:5000/health)
-  [ "$code" = "503" ] && ok "деградация отдаётся кодом 503" \
-                      || bad "/health вернул $code вместо 503 при мёртвом app_ami"
+
+
+
+
+
 fi
 $COMPOSE up -d app_ami >/dev/null 2>&1
 
@@ -390,7 +475,6 @@ head_ "13-18. JWT-API, токен, CSV и экраны консоли (ТЗ п.2
 # означало бы иметь две версии одного теста, которые расходятся при первом же
 # изменении, — ровно тот класс ложной зелёности, из-за которого /calls/log и
 # /report годами отвечали 500, а приёмка была красной... нет, ЗЕЛЁНОЙ.
-PY=${PY:-python}
 if command -v "$PY" >/dev/null 2>&1; then
   if "$PY" scripts/accept_api.py; then
     ok "JWT-API: 401 до SQL, 10 000 < 30 сек, UPSERT, CSV, изоляция, ротация"

@@ -34,7 +34,7 @@ import pika
 import redis
 import pymysql
 from dotenv import load_dotenv
-from asterisk.ami import AMIClient, AutoReconnect
+from asterisk.ami import AMIClient, SimpleAction
 
 load_dotenv()
 
@@ -61,6 +61,11 @@ HEALTH_KEY = f'scc:health:{SERVICE_NAME}'
 HEALTH_TTL = 30
 HEALTH_INTERVAL = 10
 MAP_TTL = int(os.environ.get('TENANT_MAP_TTL', '60'))
+# Проверка живости AMI и пауза перед переподключением. Ping, а не «сокет открыт»:
+# после рестарта Asterisk сокет остаётся «наш», но мёртв, и единственное, что это
+# показывает, — отсутствие ответа на Action.
+AMI_PING_INTERVAL = int(os.environ.get('AMI_PING_INTERVAL', '10'))
+AMI_RETRY_INTERVAL = int(os.environ.get('AMI_RETRY_INTERVAL', '3'))
 MAP_DIRTY_CHANNEL = os.environ.get('TENANT_MAP_DIRTY_CHANNEL',
                                    'scc:tenant_map_dirty')
 
@@ -70,10 +75,12 @@ PSTN_CONTEXTS = {'from-pstn'}
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger(__name__)
 
-# Newchannel добавлен намеренно: у DialBegin/Hangup Context есть, но Newchannel
-# приходит раньше всех и даёт Context для каналов, которые вообще не доходят до
-# Dial (входящий в несуществующий экстеншен). Без него такие звонки остаются
-# без tenant_id.
+# Newchannel добавлен намеренно: он приходит раньше всех и даёт Context для
+# каналов, которые вообще не доходят до Dial (входящий в несуществующий
+# экстеншен). Без него такие звонки остаются без tenant_id.
+# Про DialBegin заблуждение, стоившее журналу всех живых записей: поля Context
+# у него НЕТ — есть DestContext/DestChannel/DestExten, и resolve_tenant обязан
+# смотреть оба набора.
 # Reload — не для журнала звонков, а для приёмки п.12: единственный достоверный
 # способ узнать, что Asterisk перезагрузил конфигурацию. CLI «core show reloads»
 # в Asterisk 22 отсутствует, а в лог такие строки не пишут (logger.conf берёт
@@ -90,8 +97,13 @@ _CHANNEL_EP = re.compile(r'^PJSIP/(?P<ep>.+?)(?:-[0-9a-f]{6,8})?$')
 # дал бы звонок, опознанный по устаревшей карте DID при свежей карте номеров.
 _maps = {'ctx': {}, 'did': {}, 'ep': {}, 'expires_at': 0.0}
 _map_lock = threading.Lock()
-_counters = {'resolved': 0, 'unresolved': 0, 'refreshes': 0, 'reload': 0}
+_counters = {'resolved': 0, 'unresolved': 0, 'refreshes': 0, 'reload': 0,
+             'ami_reconnects': 0}
 _state = {'ami_connected': False, 'rabbit_connected': False, 'last_event': 0.0}
+# Владеет супервизор (_ami_supervisor); None означает «подключения нет», а не
+# «подключение есть, но мы не знаем» — именно это различие и отсутствовало,
+# пока ami_connected ставился один раз при старте и больше не менялся.
+_ami_client = None
 
 
 def channel_endpoint(channel):
@@ -161,9 +173,14 @@ def resolve_tenant(params):
     Порядок совпадает с диалпланом (func_odbc.conf), чтобы AMI и Asterisk не
     разошлись в том, кому принадлежит звонок.
     """
-    context = params.get('Context')
-    exten = params.get('Exten')
-    ep = channel_endpoint(params.get('Channel'))
+    context = params.get('Context') or params.get('DestContext')
+    exten = params.get('Exten') or params.get('DestExten')
+    # У DialBegin/DialEnd канала с именем Channel НЕТ вообще: Asterisk кладёт всё
+    # в Dest* (DestChannel, DestContext, DestExten, DestTenantid). Прежний код
+    # смотрел только на Channel/Context/Exten, поэтому каждое DialBegin уходило с
+    # tenant_id=None, app_new_call отбрасывал его как «никому не адресовано», и
+    # журнал не получал НИ ОДНОЙ живой записи — только засеянные initdb.
+    ep = channel_endpoint(params.get('Channel') or params.get('DestChannel'))
 
     _refresh()
     with _map_lock:
@@ -188,7 +205,7 @@ def resolve_tenant(params):
 
     _counters['unresolved'] += 1
     logger.warning(f'tenant не определён: Context={context!r} Exten={exten!r} '
-                   f'Channel={params.get("Channel")!r}')
+                   f'Channel={params.get("Channel") or params.get("DestChannel")!r}')
     return None
 
 
@@ -265,6 +282,10 @@ def _heartbeat_loop():
             'map_refreshes': _counters['refreshes'],
             # Приёмка п.12 читает именно это число до и после операций клиента.
             'reloads': _counters['reload'],
+            # Сколько раз AMI отваливался и был поднят заново. Без этой цифры
+            # «соединение чинится молча» неотличимо от «никогда не падало», а
+            # именно так и выглядела поломка: ami_connected=true, событий нет.
+            'ami_reconnects': _counters['ami_reconnects'],
             'ts': time.time(),
         }
         try:
@@ -294,25 +315,83 @@ def _map_invalidation_loop():
             time.sleep(5)
 
 
+def _ami_build():
+    """Новый AMIClient с зарегистрированными слушателями.
+
+    Именно НОВЫЙ: AutoReconnect из asterisk-ami при обрыве повторяет login() на
+    том же сокете, а после рестарта Asterisk сокет мёртв навсегда. На живом
+    стенде это выглядело так: ami_connected=true, событий нет, журнал пуст —
+    сутки, пока сервис не перезапустят. Проверено: сессия app_ami исчезла из
+    «manager show connected» и не вернулась за 30+ минут, хотя AutoReconnect
+    «работал».
+    """
+    client = AMIClient(address=ASTERISK_HOST, port=ASTERISK_PORT,
+                       timeout=180, encoding='ascii')
+    client.add_event_listener(event_listener, white_list=EVENT_WHITELIST)
+    return client
+
+
+def _ami_login():
+    try:
+        client = _ami_build()
+        future = client.login(username=ASTERISK_USER, secret=ASTERISK_PWD)
+        if future.response.is_error():
+            logger.error(f'AMI login отклонён: {future.response}')
+            return None
+        return client
+    except Exception as exc:
+        logger.error(f'AMI недоступен: {exc}')
+        return None
+
+
+def _ami_ping(client):
+    """Не «сокет открыт», а «Asterisk отвечает на Action»."""
+    try:
+        future = client.send_action(SimpleAction('Ping'))
+        resp = future.response
+        return resp is not None and not resp.is_error()
+    except Exception as exc:
+        logger.debug(f'Ping не прошёл: {exc}')
+        return False
+
+
+def _ami_supervisor():
+    """Единственный владелец правды о состоянии AMI-соединения."""
+    global _ami_client
+    while True:
+        client = _ami_client
+        if client is not None and _ami_ping(client):
+            _state['ami_connected'] = True
+            time.sleep(AMI_PING_INTERVAL)
+            continue
+        _state['ami_connected'] = False
+        if client is not None:
+            _counters['ami_reconnects'] += 1
+            logger.warning('AMI не отвечает — поднимаем новое соединение')
+            try:
+                client.logoff()
+            except Exception:
+                pass
+        _ami_client = _ami_login()
+        time.sleep(AMI_RETRY_INTERVAL)
+
+
 def run():
     logger.info('Starting ...')
     setup_rabbitmq()
     _refresh(force=True)
 
+    global _ami_client
+    _ami_client = _ami_login()
+    if _ami_client is None:
+        # Стартовый отказ не фатален: супервизор продолжит переподключаться, а
+        # /health честно покажет degraded, пока AMI не поднимется.
+        logger.warning('AMI не поднялся при старте — переподключаемся в фоне')
+
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
     threading.Thread(target=_map_invalidation_loop, daemon=True).start()
+    threading.Thread(target=_ami_supervisor, daemon=True).start()
 
-
-    client = AMIClient(address=ASTERISK_HOST, port=ASTERISK_PORT,
-                       timeout=180, encoding='ascii')
-    AutoReconnect(client)
-    client.add_event_listener(event_listener, white_list=EVENT_WHITELIST)
-
-    future = client.login(username=ASTERISK_USER, secret=ASTERISK_PWD)
-    if future.response.is_error():
-        raise Exception(str(future.response))
-
-    _state['ami_connected'] = True
     logger.info('Started.')
 
     try:
@@ -320,9 +399,11 @@ def run():
             time.sleep(1)
     except (KeyboardInterrupt, SystemExit):
         _state['ami_connected'] = False
-        client.logoff()
+        if _ami_client is not None:
+            _ami_client.logoff()
         connection.close()
         logger.info('Stopped')
+
 
 
 if __name__ == '__main__':

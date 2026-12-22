@@ -182,20 +182,44 @@ CREATE TABLE psendpointid_ips (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ----------------------------------------------------------------- ps_contacts
--- Реалтайм-контакты (ТЗ п.5.1): id = имя AOR'а.
+-- Реалтайм-контакты (ТЗ п.5.1): id = имя AOR'а + хеш контакта.
+--
+-- Схема досталась от старой версии Asterisk и была нерабочей: registrar этой
+-- сборки пишет 16 колонок, из которых здесь не было девяти, а id был VARCHAR(40) при ключе вида
+-- «<aor>^3B@<hash>». Эффект — «SQL Prepare failed» / «Data too long for column
+-- 'id'» / «Unable to bind contact ... to AOR ...»: REGISTER проходил авторизацию,
+-- получал 200 OK, но контакт не связывался НИ У ОДНОГО клиента. Веб-телефон не
+-- работал не из-за сертификата и не из-за ICE — endpoint было некуда звать.
+-- Колонки и типы выверены по сообщениям живого Asterisk 22.8 (messages.log),
+-- миграция для существующих томов:
+-- services/mariadb/migrations/2026-12-18-ps-contacts-columns.sql
 CREATE TABLE ps_contacts (
-    id                VARCHAR(40)  NOT NULL,
-    contact           VARCHAR(256) DEFAULT NULL,
-    uri               VARCHAR(256) DEFAULT NULL,
-    expiration        BIGINT       DEFAULT NULL,
-    qualify_frequency INT          DEFAULT NULL,
-    qualify_timeout   DOUBLE       DEFAULT NULL,
-    roundtrip_usec    DOUBLE       DEFAULT NULL,
-    user_agent        VARCHAR(256) DEFAULT NULL,
-    via_addr          VARCHAR(60)  DEFAULT NULL,
-    via_port          INT          DEFAULT NULL,
-    tags              VARCHAR(80)  DEFAULT NULL,
-    PRIMARY KEY (id)
+    id                 VARCHAR(256) NOT NULL,
+    -- contact/tags/expiration — наследие старой схемы; sorcery читает SELECT *
+    -- и лишние поля игнорирует, поэтому оставлены, а не удалены.
+    contact            VARCHAR(256) DEFAULT NULL,
+    tags               VARCHAR(80)  DEFAULT NULL,
+    expiration         BIGINT       DEFAULT NULL,
+    uri                VARCHAR(256) DEFAULT NULL,
+    expiration_time    BIGINT       DEFAULT NULL,
+    endpoint           VARCHAR(256) DEFAULT NULL,
+    call_id            VARCHAR(256) DEFAULT NULL,
+    reg_server         VARCHAR(256) DEFAULT NULL,
+    outbound_proxy     VARCHAR(256) DEFAULT NULL,
+    path               VARCHAR(256) DEFAULT NULL,
+    -- Флаги — строки: sorcery передаёт 'true'/'false', на TINYINT MariaDB
+    -- отвечает «Incorrect integer value: 'false'».
+    prune_on_boot      VARCHAR(10)  DEFAULT NULL,
+    authenticate_qualify VARCHAR(10) DEFAULT NULL,
+    qualify_2xx_only   VARCHAR(10)  DEFAULT NULL,
+    qualify_frequency  INT          DEFAULT NULL,
+    qualify_timeout    DOUBLE       DEFAULT NULL,
+    roundtrip_usec     DOUBLE       DEFAULT NULL,
+    user_agent         VARCHAR(256) DEFAULT NULL,
+    via_addr           VARCHAR(60)  DEFAULT NULL,
+    via_port           INT          DEFAULT NULL,
+    PRIMARY KEY (id),
+    KEY idx_ps_contacts_expiration (expiration_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ------------------------------------------------------------------- queue_table

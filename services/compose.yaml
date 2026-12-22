@@ -152,6 +152,12 @@ services:
       # Пароль БД не в образе и не в git: файл на хосте, сюда — только том.
       # `make env` создаёт его из services/asterisk/etc/odbc.ini.example.
       - ./asterisk/etc/odbc.ini:/etc/odbc.ini:ro
+      # TLS для WebRTC (transport-wss в pjsip.conf). Каталог, а не файлы:
+      # сертификат генерируется локально (`make certs`) и в git не попадает —
+      # см. .gitignore. Положить его в образ через ADD было бы тем же самым
+      # ловушечным ходом, что и конфиги: /etc/asterisk — VOLUME базового образа,
+      # поверх него висит анонимный том, переживающий пересоздание контейнера.
+      - ./asterisk/certs:/etc/asterisk/keys:ro
       # Загружаемые приветствия компаний лежат внутри этого же каталога:
       # /var/lib/asterisk/sounds/tenant/<tenant_id>/greeting -> на хосте
       # ./asterisk/sounds/ru/tenant/<tenant_id>/greeting. Отдельный mount
