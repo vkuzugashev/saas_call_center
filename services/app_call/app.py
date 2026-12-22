@@ -139,6 +139,21 @@ _EMPTY_CALL = {'uniqueid': None, 'start': None, 'end': None, 'caller': None,
 # канала, а оно меняется при переподключении.
 PSTN_CONTEXTS = {'from-pstn'}
 
+# Имя PJSIP-эндпоинта из имени канала (хэш-суффикс живой сессии снимается).
+_CHANNEL_EP = re.compile(r'^PJSIP/(?P<ep>.+?)(?:-[0-9a-f]{6,8})?$')
+
+def channel_endpoint(channel):
+    if not channel:
+        return None
+    m = _CHANNEL_EP.match(channel)
+    return m.group('ep') if m else None
+
+# Внешний номер (куда звонили): 11 цифр, начинается с 7/8 (7999…, 7495…).
+# Внутренние экстеншены (2001) и имена endpoint-ов не подходят: для исходящего
+# журнал обязан показывать набранный номер, а не первую ногу (PJSIP/<endpoint>),
+# иначе /calls/log не содержит цифр, которые набирал оператор (приёмка
+# click-to-call: «номер в журнале»).
+EXTERNAL_RE = re.compile(r'^[78]\d{10}$')
 
 def direction_of(params):
     return 'inbound' if params.get('Context') in PSTN_CONTEXTS else 'outbound'
@@ -265,12 +280,53 @@ def event_parse_and_route(body):
         logger.warning(f'Событие {event.get("event")} без Uniqueid/Linkedid')
         return
 
+    # Набранный внешний номер живёт не в DialBegin (там DestExten='s' у ноги
+    # сотрудника), а в VarSet/Newchannel ПОСЛЕ ответа (Exten=79991234567 в
+    # tenant-internal). Для исходящего журнал обязан показывать номер, а не
+    # endpoint первой ноги — обновляем callee из Exten/DestExten, пока он не
+    # стал внешним. Только существующую строку: VarSet приходит ДО DialBegin
+    # (MixMonitor включается раньше Dial()), и создание строки из VarSet
+    # оставило бы tenant_id=None → app_db кладёт её в calls_dlq.
+    exten = params.get('Exten') or params.get('DestExten')
+    if exten and EXTERNAL_RE.match(exten) and direction_of(params) == 'outbound':
+        raw = redis_get(key)
+        if raw:
+            call = json.loads(raw)
+            if not EXTERNAL_RE.match(call.get('callee') or ''):
+                call['callee'] = exten
+                redis_set(key, call)
+
     if event['event'] == 'DialBegin':
         # начало дозвона
         # Dest*-варианты не «на всякий случай»: у DialBegin нет ни CallerIDNum,
         # ни ChannelStateDesc — есть DestCallerIDNum и DestChannelStateDesc.
         caller = params.get('CallerIDNum') or params.get('DestCallerIDNum')
         callee = (params.get('DialString') or '').replace("PJSIP/", "")
+        exten = params.get('Exten') or params.get('DestExten')
+        # Журнал: набранный внешний номер первее endpoint-а первой ноги.
+        # Первичный источник — app_call_out: номер из тела /originate лежит в
+        # Redis (callout_num:<tenant>:<exten>) и известен ДО ответа ноги (нога
+        # на транк может вообще не стартовать — номер всё равно в журнале).
+        # Fallback ниже — DestExten ноги на транк (после ответа); входящий
+        # DID не затирает endpoint: следующая нога (очередь/оператор)
+        # перезапишет callee своим DialString (PJSIP/<endpoint>), а DID
+        # останется только если ног с endpoint-ом не было.
+        if not EXTERNAL_RE.match(callee or ''):
+            m = re.match(r'^.+-(\d{3,5})$', callee)
+            if m:
+                raw = redis_get(f'callout_num:{tenant_id or ""}:{m.group(1)}')
+                if raw is not None:
+                    # redis_get отдаёт json.loads от значения: setex со строкой
+                    # превращается в int — приводим обратно к строке перед match.
+                    raw = raw if isinstance(raw, str) else str(raw)
+                    if EXTERNAL_RE.match(raw):
+                        callee = raw
+        if exten and EXTERNAL_RE.match(exten) and not EXTERNAL_RE.match(callee or ''):
+            callee = exten
+        # CallerIDNum у Originate без CallerID — «<unknown>»: кто звонил —
+        # endpoint канала первой ноги (PJSIP/<tenant>-2001-<hash>).
+        if not caller or caller == '<unknown>':
+            caller = channel_endpoint(params.get('Channel') or params.get('DestChannel'))
         ts = uniqueid_to_timestamp(key)
         # todo конвертация в timestamp с миллисекундами, сейчас отбрасываем
         start = datetime.fromtimestamp(ts).isoformat() if ts else None

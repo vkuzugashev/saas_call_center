@@ -22,6 +22,7 @@ from_exten (бэкенд)»). Консоль добавляет свою про�
 import logging
 import json
 import os
+import re
 import threading
 import time
 
@@ -247,6 +248,17 @@ def originate():
     _state['ami_connected'] = True
     _state['last_ok'] = time.time()
     logger.info(f'originate tenant={tenant_id} {endpoint_id} -> {digits}')
+    # Журнал исходящего обязан показывать набранный номер (callee), а не
+    # endpoint первой ноги: номер известен здесь (тело /originate), а в
+    # событиях Asterisk он появляется только после ответа ноги сотрудника
+    # (VarSet Exten) — ненадёжно (нога может не сняться). Кладём номер в
+    # Redis по tenant+exten; app_call подставит его в callee на DialBegin.
+    if re.match(r'^[78]\d{10}$', digits):
+        try:
+            redis.Redis(host=REDIS_HOST, port=REDIS_PORT).setex(
+                f'callout_num:{tenant_id}:{exten}', 300, digits)
+        except Exception as exc:
+            logger.warning(f'callout_num не сохранён: {exc}')
     return jsonify({'status': 'dialing', 'from': endpoint_id,
                     'to': digits}), 202
 

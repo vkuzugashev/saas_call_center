@@ -251,6 +251,7 @@ services:
     container_name: scc-app_call
     environment:
       SERVICE_NAME: app_call
+      LOG_LEVEL: DEBUG
     env_file:
       - ./.env
     depends_on:

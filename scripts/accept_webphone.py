@@ -232,13 +232,50 @@ class SipWs:
         lines += ['Content-Length: 0', '', '']
         await self.ws.send('\r\n'.join(lines).encode())
 
-    async def serve(self, seconds):
+    async def _answer_invite(self, request):
+        """200 OK с SDP на входящий INVITE (автоответ для приёмки журнала).
+
+        Медиа (DTLS-SRTP) этот клиент не поднимает: SDP минимальный, DTLS
+        рукопожатие не пройдёт — но сигнальный ответ «снят трубки» Asterisk
+        принимает и продолжает диалплан: вторая нога (транк + набранный
+        номер) стартует, и в журнале появляется строка с номером (callee).
+        """
+        status, reason, headers, body = parse_sip(request)
+        sdp = ('v=0\r\n'
+               'o=- 0 0 IN IP4 127.0.0.1\r\n'
+               's=-\r\n'
+               'c=IN IP4 127.0.0.1\r\n'
+               't=0 0\r\n'
+               'm=audio 9 UDP/TLS/RTP/SAVPF 0 8 96\r\n'
+               'a=rtpmap:0 PCMU/8000\r\n'
+               'a=rtpmap:8 PCMA/8000\r\n'
+               'a=rtpmap:96 telephone-event/8000\r\n'
+               'a=rtcp-mux\r\n'
+               'a=setup:active\r\n'
+               'a=fingerprint:sha-256 '
+               '00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:'
+               '00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\n')
+        lines = ['SIP/2.0 200 OK']
+        for h in ('via', 'from', 'to', 'call-id', 'cseq'):
+            v = (headers.get(h) or [None])[0]
+            if v:
+                lines.append(f'{h.upper()}: {v}')
+        if 'tag' not in (headers.get('to') or [''])[0].lower():
+            lines[-2] = lines[-2] + f';tag={uuid.uuid4().hex[:8]}'
+        lines += ['Contact: <' + self.contact_uri + '>',
+                  'Content-Type: application/sdp',
+                  f'Content-Length: {len(sdp)}', '', sdp]
+        await self.ws.send('\r\n'.join(lines).encode())
+        return True
+
+    async def serve(self, seconds, answer=True):
         """Держать соединение и отвечать на запросы Asterisk.
 
         Без этого регистрация формально живёт, но qualify-OPTIONS остаются без
         ответа, contact помечается Unavail, и Originate не проходит.
         """
         end = time.time() + seconds
+        answered = False
         while time.time() < end:
             try:
                 raw = await asyncio.wait_for(self.ws.recv(), timeout=1)
@@ -250,11 +287,14 @@ class SipWs:
             head = data.split('\n', 1)[0].strip()
             if head.upper().startswith(('OPTIONS', 'NOTIFY', 'MESSAGE')):
                 await self._respond(data)
-            elif head.upper().startswith('INVITE'):
-                # Звонок дошёл до трубки. Отвечать 200 с SDP здесь нечем:
-                # медиа (DTLS-SRTP) этот клиент не поднимает, и честнее оставить
-                # вызов ringing, чем изображать соединение.
-                print('     INVITE от Asterisk — вызов дошёл до клиента')
+            elif head.upper().startswith('INVITE') and answer and not answered:
+                try:
+                    await self._answer_invite(data)
+                    answered = True
+                    print('OK   INVITE отвечен (SDP, сигнальный ответ) — '
+                          'диалплан продолжит на транк')
+                except Exception as exc:
+                    print(f'FAIL INVITE ответ: {exc}')
 
     async def close(self):
         if self.ws:
@@ -360,6 +400,10 @@ def main():
     p.add_argument('--password')
     p.add_argument('--expires', type=int, default=300)
     p.add_argument('--hold', type=int, default=0)
+    p.add_argument('--answer', action='store_true', default=True,
+                   help='отвечать на INVITE (200 OK + SDP) — нужно, чтобы '
+                        'первая нога Originate снялась и диалплан пошёл на транк')
+    p.add_argument('--no-answer', action='store_false', dest='answer')
     p.add_argument('--insecure', action='store_true',
                    help='не проверять сертификат (самоподписанный на dev)')
     p.add_argument('--cafile', help='проверить сертификат этим CA вместо -insecure')

@@ -73,6 +73,60 @@ trunk_ok = r.status_code == 200 and did in page
 check('транк добавлен экраном консоли и виден в списке', trunk_ok,
       f'POST {r.status_code}, DID в списке: {did in page}')
 
+# --- софтфон для позитивного пути -----------------------------------------
+# Первая нога Originate — канал сотрудника: без контакта в ps_contacts она не
+# создаётся (звонок не ставится, журнал пуст). Приёмка обязана сама держать
+# зарегистрированный UA (RFC 7118 wss), а не надеяться на пункт 3: контакт
+# живёт ~300 с, а порядок пунктов приёмки не гарантирован. UA ещё и отвечает
+# на INVITE (200+SDP) — без ответа ноги Asterisk не переходит ко второй ноге
+# (транк + набранный номер), и callee в журнале остаётся endpoint, а не номер.
+ua = None
+ua_ok = False
+ua_log = '/tmp/acc_wss_callout.log'
+sip_pwd = os.getenv('ACCEPT_SIP_PWD')
+if not sip_pwd:
+    # пароль endpoint-а <tenant>-2001 из ps_auths (держит mariadb, не .env)
+    try:
+        root_pwd = ''
+        env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                                'services', '.env')
+        with open(env_path) as f:
+            for line in f:
+                if line.startswith('MARIADB_ROOT_PASSWORD='):
+                    root_pwd = line.strip().split('=', 1)[1]
+        import subprocess
+        out = subprocess.run(
+            ['docker', 'exec', 'scc-mariadb', 'mariadb', '-uroot',
+             f'-p{root_pwd}', 'call_center', '-e',
+             f"SELECT password FROM ps_auths WHERE id='{tid}-2001'"],
+            capture_output=True, text=True, timeout=30)
+        rows = [l for l in out.stdout.splitlines() if l.strip() and not
+                l.startswith('password') and not l.startswith('---')]
+        sip_pwd = rows[0].strip() if rows else ''
+    except Exception as exc:
+        sip_pwd = ''
+        print(f'     ps_auths не прочитан: {exc}')
+if sip_pwd:
+    ua = subprocess.Popen(
+        [sys.executable, 'scripts/accept_webphone.py', '--tenant', tid,
+         '--exten', '2001', '--password', sip_pwd, '--insecure', '--hold', '90',
+         '--answer'],
+        stdout=open(ua_log, 'w'), stderr=subprocess.STDOUT)
+    waited = 0
+    while waited < 25:
+        time.sleep(1)
+        waited += 1
+        if os.path.exists(ua_log) and ('OK   REGISTER' in open(ua_log).read()):
+            break
+    ua_ok = os.path.exists(ua_log) and 'OK   REGISTER' in open(ua_log).read() \
+        and 'FAIL' not in open(ua_log).read()
+    if ua_ok:
+        print('     софтфон зарегистрирован (wss, контакт связан)')
+    else:
+        print('     софтфон НЕ зарегистрирован — см. ' + ua_log)
+else:
+    print('     пароль ps_auths не получен — софтфон не запущен')
+
 # --- сам звонок -------------------------------------------------------------
 # Позитивный путь требует зарегистрированного софтфона: первая нога Originate —
 # канал сотрудника, и без контакта в ps_contacts Asterisk не создаёт её.
@@ -97,12 +151,12 @@ else:
 print(f'     ответ: {r.status_code} {body}')
 
 # 202 при Async=true означает «Asterisk принял КОМАНДУ», а не «звонок пошёл»:
-# первая нога поднимается уже в фоне, и без зарегистрированного софтфона она не
-# поднимается никогда. Проверено на стенде: 202 есть, строки в журнале — нет.
-# Поэтому настоящий признак звонка ищем в журнале, а не в коде ответа.
+# первая нога поднимается уже в фоне. Признак звонка — строка в журнале с
+# НАБРАННЫМ номером (callee ноги на транк), а не endpoint первой ноги: журнал
+# исходящего обязан показывать, куда звонили (ТЗ п.8 экран журнала).
 dialed = '79991234567'
 seen = False
-for _ in range(6):
+for _ in range(12):
     time.sleep(5)
     if dialed in s.get(CONSOLE + '/calls/log', timeout=60).text:
         seen = True
@@ -111,9 +165,17 @@ if not trunk_ok:
     pass
 elif seen:
     check('исходящий звонок появился в журнале (ТЗ п.8)', True)
+elif ua_ok if 'ua_ok' in dir() else False:
+    check('исходящий звонок появился в журнале (ТЗ п.8)', False,
+          'UA зарегистрирован и отвечал на INVITE, номера в журнале нет — '
+          'наш баг: callee не заполняется номером ноги на транк')
 else:
     warn('исходящий звонок в журнале не появился',
-         'нужен живой софтфон: первая нога Originate не поднимается')
+         'софтфон не поднялся: первая нога Originate не создаётся')
+
+if ua:
+    ua.terminate()
+    ua.wait(timeout=5)
 
 # --- негативные случаи ------------------------------------------------------
 r = s.post(CONSOLE + '/callout', json={'exten': '9999', 'number': '79991234567'},
