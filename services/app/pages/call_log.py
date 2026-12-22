@@ -126,6 +126,30 @@ def export_calls_csv():
     return resp
 
 
+@call_log_bp.route('/calls/<int:call_id>/summary', methods=['POST'])
+@login_required
+def request_summary(call_id):
+    """«Сделать summary»: флаг в call_transcriptions, воркер забирает (ТЗ п.8).
+
+    Не HTTP-вызов воркера из консоли — иначе 50 клиентов жмут и консоль
+    висит. Строка создаётся, если транскрибации ещё нет (звонок без
+    записи/транскрибации — флаг ждёт появления текста).
+    """
+    tid = tenant_id()
+    if not tid:
+        flash('Сводка доступна пользователю компании.', 'warning')
+        return redirect(url_for('call_log_bp.show_log'))
+    with get_session() as session:
+        session.execute(
+            text('INSERT INTO call_transcriptions (call_id, tenant_id, '
+                 'summary_requested, created_at) VALUES (:cid, :tid, 1, '
+                 'NOW()) ON DUPLICATE KEY UPDATE summary_requested = 1, '
+                 'updated_at = NOW()'),
+            {'cid': call_id, 'tid': tid})
+        session.commit()
+    return redirect(url_for('call_log_bp.show_log'))
+
+
 @call_log_bp.route("/record/<int:id>")
 @login_required
 def get_record_file(id):

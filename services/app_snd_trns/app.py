@@ -165,67 +165,79 @@ def recognize_audio(record_file):
             continue
     return None
 
+def _run_batch():
+    """Одна партия выборки+обработки (без сна). Возвращает число строк."""
+    ensure_db()
+    try:
+        # Транскрибация — платная функция: она включена только там, где её
+        # оплатят (ТЗ п.8). Три строки по плану tenant:
+        #   free    — нет (исключены);
+        #   pro     — все звонки с записью;
+        #   premium — только category='problem' (calls.category_id).
+        # JOIN calls даёт category_id; call_categories.slug='problem' — id
+        # категории (заводится миграцией/seed; нет строки → premium молчит).
+        cursor.execute("""
+            SELECT c.id, c.record_file, c.tenant_id
+            FROM calls c
+            JOIN tenants t ON t.id = c.tenant_id
+            WHERE c.call_status = 'ANSWER'
+              AND c.record_file IS NOT NULL
+              AND c.transcription_id IS NULL
+              AND t.plan <> 'free'
+              AND t.status <> 'suspended'
+              AND (t.plan <> 'premium'
+                   OR c.category_id = (SELECT id FROM call_categories
+                                       WHERE slug = 'problem' LIMIT 1))
+            LIMIT 100
+        """)
+        records = cursor.fetchall()
+    except pymysql.err.MySQLError as exc:
+        logger.error(f'Не удалось выбрать звонки: {exc}')
+        time.sleep(5)
+        return 0
+
+    for record in records:
+        call_id, record_file, tenant_id = (record["id"],
+                                           record["record_file"],
+                                           record["tenant_id"])
+        logger.info(f"Пытаемся распознать звонок {call_id} tenant {tenant_id}")
+
+        downloaded_file_path = os.path.join(TEMP_DIR, f"{call_id}.wav")
+        if not download_file(record_file, downloaded_file_path):
+            logger.error(f"Не удалось скачать файл для звонка с ID: {call_id}")
+            continue
+
+        try:
+            # Ключ в бакете повторяет раскладку записей на диске:
+            # <tenant_id>/<call_id>.wav — иначе пятьдесят компаний лежат
+            # в одном префиксе и раздать их по доступу нельзя.
+            yos_object_name = f"{tenant_id}/{call_id}.wav"
+            yos_file_uri = upload_file_to_yos_bucket(downloaded_file_path,
+                                                    yos_object_name)
+            transcription_id = recognize_audio(yos_file_uri)
+            if transcription_id:
+                cursor.execute("""
+                    UPDATE calls
+                    SET transcription_id = %s
+                    WHERE id = %s
+                """, (transcription_id, call_id))
+                logger.info(f"Успешно создано задание с transcription_id: {transcription_id}")
+            else:
+                logger.warning(f"Не создать задание с ID: {call_id}")
+        except Exception as exc:
+            logger.error(f"Ошибка обработки звонка {call_id}: {exc}")
+        finally:
+            try:
+                os.remove(downloaded_file_path)
+            except OSError as exc:
+                logger.error(f"Ошибка при удалении временного файла: {exc}")
+    return len(records)
+
+
 # Основная функция для периодического опроса базы данных
 def poll_and_process_records():
     while True:
-        ensure_db()
-        try:
-            # Транскрибация — платная функция: она включена только там, где её
-            # оплатят (ТЗ п.8). JOIN с tenants покрывает и suspended-tenant-ов:
-            # у suspended план остаётся, но строку можно пометить отдельно.
-            cursor.execute("""
-                SELECT c.id, c.record_file, c.tenant_id
-                FROM calls c
-                JOIN tenants t ON t.id = c.tenant_id
-                WHERE c.call_status = 'ANSWER'
-                  AND c.record_file IS NOT NULL
-                  AND c.transcription_id IS NULL
-                  AND t.plan <> 'free'
-                  AND t.status <> 'suspended'
-                LIMIT 100
-            """)
-            records = cursor.fetchall()
-        except pymysql.err.MySQLError as exc:
-            logger.error(f'Не удалось выбрать звонки: {exc}')
-            time.sleep(5)
-            continue
-
-        for record in records:
-            call_id, record_file, tenant_id = (record["id"],
-                                               record["record_file"],
-                                               record["tenant_id"])
-            logger.info(f"Пытаемся распознать звонок {call_id} tenant {tenant_id}")
-
-            downloaded_file_path = os.path.join(TEMP_DIR, f"{call_id}.wav")
-            if not download_file(record_file, downloaded_file_path):
-                logger.error(f"Не удалось скачать файл для звонка с ID: {call_id}")
-                continue
-
-            try:
-                # Ключ в бакете повторяет раскладку записей на диске:
-                # <tenant_id>/<call_id>.wav — иначе пятьдесят компаний лежат
-                # в одном префиксе и раздать их по доступу нельзя.
-                yos_object_name = f"{tenant_id}/{call_id}.wav"
-                yos_file_uri = upload_file_to_yos_bucket(downloaded_file_path,
-                                                        yos_object_name)
-                transcription_id = recognize_audio(yos_file_uri)
-                if transcription_id:
-                    cursor.execute("""
-                        UPDATE calls
-                        SET transcription_id = %s
-                        WHERE id = %s
-                    """, (transcription_id, call_id))
-                    logger.info(f"Успешно создано задание с transcription_id: {transcription_id}")
-                else:
-                    logger.warning(f"Не создать задание с ID: {call_id}")
-            except Exception as exc:
-                logger.error(f"Ошибка обработки звонка {call_id}: {exc}")
-            finally:
-                try:
-                    os.remove(downloaded_file_path)
-                except OSError as exc:
-                    logger.error(f"Ошибка при удалении временного файла: {exc}")
-
+        _run_batch()
         logger.info(f"Жду {POLLING_INTERVAL} секунд...")
         time.sleep(POLLING_INTERVAL)
 
@@ -258,9 +270,17 @@ def heartbeat():
         time.sleep(HEALTH_INTERVAL)
 
 
+def _run_batch_once():
+    """Одна партия без сна — для приёмки п.7/офлайн-проверки фильтра."""
+    return _run_batch()
+
+
 try:
     threading.Thread(target=heartbeat, daemon=True).start()
-    poll_and_process_records()
+    if '--once' in sys.argv:
+        _run_batch_once()
+    else:
+        poll_and_process_records()
 except KeyboardInterrupt:
     logger.info("\nПрервано пользователем.")
 finally:

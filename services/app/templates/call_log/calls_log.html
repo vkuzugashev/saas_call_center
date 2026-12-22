@@ -118,6 +118,10 @@
                     {% endif %}
                     {% if row.summary %}
                        <div class="small text-muted mt-1">{{ row.summary }}</div>
+                    {% else %}
+                       <form method="post" action="{{ url_for('call_log_bp.request_summary', call_id=call.id) }}" class="mt-1">
+                           <button type="submit" class="btn btn-outline-secondary btn-sm">Сводка</button>
+                       </form>
                     {% endif %}
                 {% elif call.transcription_status == -1 %}
                     <span class="badge bg-danger">Ошибка</span>

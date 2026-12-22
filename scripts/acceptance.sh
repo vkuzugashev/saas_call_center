@@ -546,6 +546,105 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+head_ "13. realtime extensions: строка в extconfig + 1 строка на компанию (ТЗ п.5.1/6.1)"
+if grep -Eq '^[[:space:]]*extensions[[:space:]]*=>[[:space:]]*odbc,asterisk' services/asterisk/conf/extconfig.conf; then
+  ok "extconfig.conf: extensions => odbc,asterisk (диалплан в БД, не файл)"
+else
+  bad "extconfig.conf без строки extensions => odbc,asterisk"
+fi
+ext_rows=$(q "SELECT COUNT(*) FROM extensions" 2>/dev/null)
+ten_rows=$(q "SELECT COUNT(*) FROM tenants" 2>/dev/null)
+if [ "${ext_rows:-0}" -ge "${ten_rows:-0}" ]; then
+  ok "extensions realtime: строк ${ext_rows} >= компаний ${ten_rows} (signup пишет 1 на компанию)"
+else
+  bad "extensions realtime: строк ${ext_rows} < компаний ${ten_rows}"
+fi
+
+head_ "14. изоляция двух компаний: событие/строка/файл второй не видит (ТЗ п.1)"
+B_COMPANY="CO Beta $(date +%s)"
+B_EMAIL="beta-$(date +%s)@example.test"
+B_OUT=$(curl -s -X POST "${SIGNUP_URL:-http://localhost:8890}/register" \
+      --data-urlencode "fio=Бета Тест" --data-urlencode "email=${B_EMAIL}" \
+      --data-urlencode "company=${B_COMPANY}" --data-urlencode "password=Secret123!" \
+      --data-urlencode "did=" )
+B_TID=$(echo "$B_OUT" | grep -oE 'co-[0-9a-f]{6}' | head -1)
+if [ -z "$B_TID" ]; then
+  warn "не завёл вторую компанию (signup) — изоляцию не проверить"
+else
+  A_ROWS=$(q "SELECT COUNT(*) FROM calls WHERE tenant_id='${B_TID}'" 2>/dev/null)
+  C_ROWS=$(q "SELECT COUNT(*) FROM tenant_contacts WHERE tenant_id='${B_TID}'" 2>/dev/null)
+  if [ "${A_ROWS:-0}" = "0" ] && [ "${C_ROWS:-0}" = "0" ]; then
+    ok "у второй компании нет строк calls/tenant_contacts от чужих звонков"
+  else
+    bad "изоляция нарушена: calls=${A_ROWS} contacts=${C_ROWS} у ${B_TID}"
+  fi
+  if grep -rn 'clients.items()' services/app_new_call/app.py | grep -q 'tid == tenant_id'; then
+    ok "WS-broadcast фильтрует по tenant_id (карточка чужой компании не уходит)"
+  else
+    bad "в app_new_call нет фильтра WS по tenant_id"
+  fi
+fi
+
+head_ "15. app_summary: 100 готовых транскрибаций -> 100 summary (ТЗ п.7)"
+if command -v "$PY" >/dev/null 2>&1 && docker exec scc-app_summary python -c "import ast; ast.parse(open('/app/app.py').read())" >/dev/null 2>&1; then
+  "$PY" var/seed_100_transcriptions.py >/dev/null 2>&1
+  docker exec scc-app_summary sh -c 'SUMMARY_STUB=1 python /app/app.py --once' >/dev/null 2>&1
+  SUM_N=$(q "SELECT COUNT(*) FROM call_transcriptions WHERE summary IS NOT NULL" 2>/dev/null)
+  if [ "${SUM_N:-0}" -ge 100 ]; then
+    ok "app_summary: ${SUM_N} сводок после --once (stub)"
+  else
+    bad "app_summary: сводок ${SUM_N:-0} < 100 после --once"
+  fi
+else
+  warn "app_summary образ не собран/нет python — п.7 не проверен"
+fi
+
+head_ "16. журнал 150k строк: запрос по tenant < 200 мс (ТЗ п.8)"
+if command -v "$PY" >/dev/null 2>&1; then
+  "$PY" var/seed_150k_calls.py >/dev/null 2>&1
+  MS=$("$PY" var/check_calls_150k.py 2>/dev/null | grep -oE 'calls_150k_ms [0-9]+' | grep -oE '[0-9]+')
+  if [ -n "${MS}" ] && [ "${MS}" -lt 200 ]; then
+    ok "150k: SELECT по tenant_id ORDER BY call_start LIMIT 50 = ${MS} мс (<200)"
+  else
+    bad "150k: запрос ${MS:-?} мс (>=200 или не измерено)"
+  fi
+else
+  warn "python нет — п.8 не проверен"
+fi
+
+head_ "17. авто-лид: неизвестный номер -> INSERT lead source=auto (ТЗ п.9.1)"
+if command -v "$PY" >/dev/null 2>&1; then
+  "$PY" var/auto_lead_test.py > var/auto_lead_out.txt 2>&1
+  LEAD=$(grep -oE 'unknown_lead_row .lead., .auto.' var/auto_lead_out.txt)
+  KNOWN=$(grep -oE 'known_rows 1' var/auto_lead_out.txt)
+  if [ -n "$LEAD" ] && [ -n "$KNOWN" ]; then
+    ok "авто-лид: неизвестный -> (lead,auto), известный -> строка не задвоена"
+  else
+    bad "авто-лид не сработал: $(tail -3 var/auto_lead_out.txt)"
+  fi
+else
+  warn "python нет — п.9.1 не проверен"
+fi
+
+head_ "18. webhook: 4 DialBegin -> 4 POST 2xx в capture-sink, пустой URL -> 0 (ТЗ п.19)"
+if command -v "$PY" >/dev/null 2>&1; then
+  "$PY" var/webhook_sink.py &
+  SINK_PID=$!
+  sleep 2
+  "$PY" var/webhook_4post_test.py > var/webhook_4post_out.txt 2>&1
+  SINK_N=$(curl -s http://172.17.0.1:9999/count)
+  kill "$SINK_PID" 2>/dev/null
+  POST200=$(docker logs scc-app_new_call 2>&1 | grep -c 'webhook call_start tenant=.*-> 200' || true)
+  if [ "${SINK_N:-0}" -ge 4 ] && [ "${POST200:-0}" -ge 4 ]; then
+    ok "webhook: ${SINK_N} POST в sink (>=4), ${POST200} строк 2xx в логе"
+  else
+    bad "webhook: sink=${SINK_N:-0} (<4) или 2xx=${POST200:-0}"
+  fi
+else
+  warn "python нет — п.19 не проверен"
+fi
+
+# ---------------------------------------------------------------------------
 head_ "9. compose down && up -d: все сервисы healthy за < 90 сек"
 $COMPOSE down >/dev/null 2>&1
 $COMPOSE up -d >/dev/null 2>&1

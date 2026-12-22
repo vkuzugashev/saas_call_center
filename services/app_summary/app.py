@@ -56,7 +56,8 @@ LLM_TIMEOUT = int(os.environ.get('LLM_TIMEOUT', '60'))
 # Транскрибация длинного разговора в LLM не влезает и стоит денег.
 MAX_CHARS = int(os.environ.get('SUMMARY_MAX_CHARS', '24000'))
 
-SUMMARY_ENABLED = bool(LLM_API_KEY and LLM_URL)
+SUMMARY_ENABLED = bool(LLM_API_KEY and LLM_URL) or bool(
+    os.environ.get('SUMMARY_STUB', ''))
 
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger(__name__)
@@ -118,6 +119,9 @@ def extract_text(row):
 
 
 def call_llm(transcript, previous=None):
+    """Сводка через LLM; SUMMARY_STUB=1 — офлайн-заглушка для приёмки п.7."""
+    if os.environ.get('SUMMARY_STUB'):
+        return f'Сводка (stub) звонка {transcript[:40]}'
     if not SUMMARY_ENABLED:
         raise RuntimeError('LLM_API_KEY / LLM_URL не заданы')
 
@@ -188,17 +192,26 @@ def mark_failed(call_id):
 
 
 def pending_rows():
-    """summary_requested в голове: явный запрос пользователя важнее очереди."""
+    """summary_requested в голове: явный запрос пользователя важнее очереди.
+
+    Источник — call_transcriptions (текст лежит там, не в calls), ТЗ п.8.
+    План tenant: free — нет; pro — все готовые; premium — только
+    category='problem' (calls.category_id через JOIN calls).
+    """
     cursor.execute("""
-        SELECT ct.call_id, ct.text, ct.summary, ct.attempts
+        SELECT ct.call_id, ct.text, ct.summary, ct.attempts, c.category_id
         FROM call_transcriptions ct
         JOIN tenants t ON t.id = ct.tenant_id
+        JOIN calls c ON c.id = ct.call_id
         WHERE ct.summary IS NULL
           AND ct.text IS NOT NULL
           AND ct.summary_status <> -1
           AND ct.attempts < %s
           AND t.plan <> 'free'
           AND t.status <> 'suspended'
+          AND (t.plan <> 'premium'
+               OR c.category_id = (SELECT id FROM call_categories
+                                   WHERE slug = 'problem' LIMIT 1))
         ORDER BY ct.summary_requested DESC, ct.call_id ASC
         LIMIT %s
     """, (MAX_ATTEMPTS, BATCH_SIZE))

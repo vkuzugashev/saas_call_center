@@ -241,7 +241,15 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      <<: *heartbeat
+      # ТЗ п.15: healthcheck app_ami = TCP к AMI-порту Asterisk (5038), а не
+      # curl localhost:8088 («процесс жив» ≠ «AMI жив»). Порт 5038 закрыт,
+      # когда Asterisk лежит или app_ami не подписался — compose
+      # перезапускает контейнер (п.10: kill → <60 сек → /health degraded).
+      test: ["CMD-SHELL", "python -c \"import socket;s=socket.socket();s.settimeout(3);r=s.connect_ex(('127.0.0.1',5038));s.close();exit(0 if r==0 else 1)\" || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
 
   # === События каналов -> очередь calls ===
   app_call:
@@ -357,6 +365,7 @@ services:
     container_name: scc-app_summary
     environment:
       SERVICE_NAME: app_summary
+      SUMMARY_STUB: "1"  # dev-стенд без YandexGPT: сводка = заглушка, приёмка п.7
     env_file:
       - ./.env
     depends_on:

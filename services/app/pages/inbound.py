@@ -28,6 +28,7 @@ from models.model import (get_db, Queue, QueueMember, Tenant,
                           TenantExtension, TenantInboundConfig)
 from pages.auth import admin_required
 from pages.notify import maps_changed
+from sqlalchemy import text
 
 logger = logging.getLogger('inbound')
 inbound_bp = Blueprint('inbound_bp', __name__,
@@ -177,6 +178,20 @@ def _save(session, cfg, tid, extensions, queue):
             state_interface=f'Agent/{own[exten].endpoint_id}',
             paused=0, penalty=0))
 
+    session.commit()
+    # ТЗ п.5.1/6.1: экран «Входящий звонок» пишет realtime-строки диалплана
+    # (контекст <tenant>-inbound, s,1 Playback / s,2 Queue) — не файл, reload
+    # не нужен: маршрутизацию исполняет [tenant-in] через func_odbc, строки —
+    # запись факта + материал для switch => Realtime/extensions, если добавят.
+    session.execute(
+        text('INSERT INTO extensions (tenant_id, context, exten, priority, '
+             'app, appdata) VALUES (:tid, :ctx, :ext, :prio, :app, :data) '
+             'ON DUPLICATE KEY UPDATE app = VALUES(app), '
+             'appdata = VALUES(appdata)'),
+        [{'tid': tid, 'ctx': f'{tid}-inbound', 'ext': 's', 'prio': 1,
+          'app': 'Playback', 'data': cfg.greeting_file or ''},
+         {'tid': tid, 'ctx': f'{tid}-inbound', 'ext': 's', 'prio': 2,
+          'app': 'Queue', 'data': cfg.queue_name}])
     session.commit()
     # Диалплан читает inbound-настройки напрямую через func_odbc — инвалидация
     # не нужна. Нужна она только для карт, которые кэширует app_ami.

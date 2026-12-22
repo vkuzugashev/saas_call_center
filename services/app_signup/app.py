@@ -304,6 +304,17 @@ def provision(conn, slug, company, email, fio, password, did):
                  ENDPOINT_TEMPLATE['webrtc'], ENDPOINT_TEMPLATE['language'],
                  slug))
 
+            # ТЗ п.6.1: контекст <tenant>-inbound в realtime extensions —
+            # ОДНА INSERT-строка при регистрации, не файл диалплана. appdata
+            # ведёт в статический [tenant-in] (маршрутизация данными
+            # func_odbc, reload не нужен); экран «Входящий звонок» дописывает
+            # s,1 Playback / s,2 Queue тем же контекстом (ON DUPLICATE KEY).
+            cur.execute(
+                'INSERT INTO extensions (tenant_id, context, exten, priority, '
+                '    app, appdata) VALUES (%s, %s, %s, %s, %s, %s) '
+                'ON DUPLICATE KEY UPDATE appdata = VALUES(appdata)',
+                (slug, f'{slug}-inbound', 's', 1, 'Goto', 'tenant-in,s,1'))
+
             # VoiceMail(${VM_EXTEN}@${TENANT_ID}) из [tenant-in] — контекст
             # ящика равен slug-у, иначе голосовая почта не найдёт mailbox.
             cur.execute(

@@ -342,6 +342,19 @@ async def handle_incoming_message(message):
             # False = БД не ответила (не путать с None = номера нет).
             lookup_failed = contact is False
             is_new = contact is None
+            if is_new and not lookup_failed:
+                # ТЗ п.9.1: неизвестный номер сам становится лидом — INSERT
+                # автоматически, не «жми добавить». source='auto' — разметка
+                # типа (лид→контакт→контрагент) меняется клиентом в консоли.
+                try:
+                    with db.connect() as conn:
+                        conn.execute(table_contacts.insert().values(
+                            tenant_id=tenant_id, phone=caller, name=caller,
+                            contact_type='lead', source='auto'))
+                        conn.commit()
+                except Exception as exc:
+                    logger.error(f'авто-лид не сохранён tenant={tenant_id} '
+                                 f'caller={caller}: {exc}')
             if contact is None or contact is False:
                 contact = get_default_client_info(caller)
             contact['tenant_id'] = tenant_id
