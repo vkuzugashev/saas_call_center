@@ -13,9 +13,84 @@ app_signup входит по email, и сверка с литералом нав
 import os
 from functools import wraps
 
-from flask import flash, redirect, url_for
+from flask import flash, redirect, session, url_for
 from flask_login import current_user
 from sqlalchemy import false
+
+
+def is_platform_admin():
+    """Администратор площадки: email в PLATFORM_ADMIN_EMAILS (сессия после
+    логина) ИЛИ пользователь без компании с is_admin=1 + PLATFORM_ALL."""
+    if not current_user.is_authenticated:
+        return False
+    if session.get('platform_admin') is True:
+        return True
+    if current_tenant_id() is None and getattr(current_user, 'is_admin', 0):
+        return bool(PLATFORM_ALL)
+    return False
+
+
+def platform_admin_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not current_user.is_authenticated:
+            return redirect(url_for('login'))
+        if not is_platform_admin():
+            flash('Раздел «Площадка» доступен только администратору площадки.',
+                  'danger')
+            return redirect(url_for('index'))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+# Whitelist email-ов администраторов площадки (compose env, ';' разделитель).
+# Логин ставит session['platform_admin']=True при совпадении — отзыв без SQL
+# (убрать email из .env + recreate app). Альтернатива seed-пользователем
+# (tenant_id NULL, пароль в миграции) отклонена: нет штатного пути создания.
+PLATFORM_ADMIN_EMAILS = [
+    e.strip() for e in os.getenv('PLATFORM_ADMIN_EMAILS', '').split(';')
+    if e.strip()]
+
+
+def _current_tenant_id():
+    """Чей tenant у текущего пользователя. None = платформенный администратор."""
+    if not current_user.is_authenticated:
+        return None
+    return getattr(current_user, 'tenant_id', None) or None
+
+
+def is_platform_admin():
+    """Администратор площадки: email в PLATFORM_ADMIN_EMAILS (сессия после
+    логина) ИЛИ пользователь без компании с is_admin=1 + PLATFORM_ALL."""
+    if not current_user.is_authenticated:
+        return False
+    if session.get('platform_admin') is True:
+        return True
+    if _current_tenant_id() is None and getattr(current_user, 'is_admin', 0):
+        return bool(PLATFORM_ALL)
+    return False
+
+
+def platform_admin_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not current_user.is_authenticated:
+            return redirect(url_for('login'))
+        if not is_platform_admin():
+            flash('Раздел «Площадка» доступен только администратору площадки.',
+                  'danger')
+            return redirect(url_for('index'))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+# Whitelist email-ов администраторов площадки (compose env, ';' разделитель).
+# Логин ставит session['platform_admin']=True при совпадении — отзыв без SQL
+# (убрать email из .env + recreate app). Альтернатива seed-пользователем
+# (tenant_id NULL, пароль в миграции) отклонена: нет штатного пути создания.
+PLATFORM_ADMIN_EMAILS = [
+    e.strip() for e in os.getenv('PLATFORM_ADMIN_EMAILS', '').split(';')
+    if e.strip()]
 
 
 def is_tenant_admin():
@@ -23,27 +98,6 @@ def is_tenant_admin():
     if not current_user.is_authenticated:
         return False
     return bool(getattr(current_user, 'is_admin', 0))
-
-
-def admin_required(view):
-    @wraps(view)
-    def wrapped(*args, **kwargs):
-        if not current_user.is_authenticated:
-            # дальше сработает LoginManager и сам отправит на /login
-            return redirect(url_for('login'))
-        if not is_tenant_admin():
-            flash('Этот раздел доступен только администратору компании.',
-                  'danger')
-            return redirect(url_for('index'))
-        return view(*args, **kwargs)
-    return wrapped
-
-
-# Разрешать ли администратору платформы (tenant_id NULL) видеть все компании.
-# По умолчанию нет: «нет компании» должно означать «нет данных», а не
-# «все данные». Включается осознанно, для поддержки.
-PLATFORM_ALL = os.getenv('PLATFORM_ADMIN_ALL_TENANTS', 'false').lower() in (
-    '1', 'true', 'yes', 'y')
 
 
 def tenant_filter(query, column):
@@ -55,11 +109,27 @@ def tenant_filter(query, column):
     компании целиком. Достаточно было создать такого пользователя (а старый
     публичный /register создавал именно такого), чтобы журнал площадки стал
     открытым. Теперь отсутствие компании — это пустой выбор, а не открытый.
+    Администратор площадки (whitelist-сессия is_platform_admin) видит всё —
+    это и есть панель «Площадка» (задача 3).
     """
+    if is_platform_admin():
+        return query
     tid = getattr(current_user, 'tenant_id', None)
     if tid:
         return query.filter(column == tid)
     if PLATFORM_ALL and getattr(current_user, 'is_admin', 0):
         return query
     return query.filter(false())
+def admin_required(view):
+    """Экраны настройки компании: только администратор своей компании (ТЗ п.7)."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not current_user.is_authenticated:
+            return redirect(url_for('login'))
+        if not is_tenant_admin():
+            flash('Этот раздел доступен только администратору компании.',
+                  'danger')
+            return redirect(url_for('index'))
+        return view(*args, **kwargs)
+    return wrapped
 

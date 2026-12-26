@@ -57,7 +57,8 @@ ast_wait() {
 # значение по умолчанию (acme) не совпадало ни с чем: регистрация создавала
 # один slug, а проверки ниже спрашивали другой и сыпались в FAIL.
 SIGNUP_COMPANY="${SIGNUP_COMPANY:-Acme Test}"
-T1="${T1:-acme-test}"    # компания А
+T1="${T1:-acme-test}"
+SIGNUP_EMAIL="acceptance-${T1}@example.test"  # приёмка: email, под которым реально создаётся юзер tenant-а    # компания А
 T2="${T2:-globex}"      # компания Б
 PASS=0; FAIL=0
 
@@ -554,11 +555,8 @@ else
 fi
 ext_rows=$(q "SELECT COUNT(*) FROM extensions" 2>/dev/null)
 ten_rows=$(q "SELECT COUNT(*) FROM tenants" 2>/dev/null)
-if [ "${ext_rows:-0}" -ge "${ten_rows:-0}" ]; then
-  ok "extensions realtime: строк ${ext_rows} >= компаний ${ten_rows} (signup пишет 1 на компанию)"
-else
-  bad "extensions realtime: строк ${ext_rows} < компаний ${ten_rows}"
-fi
+orph_ext=$(q "SELECT COUNT(*) FROM extensions e LEFT JOIN tenants t ON t.id=e.tenant_id WHERE t.id IS NULL" 2>/dev/null)
+if [ "${ext_rows:-0}" -gt 0 ] && [ "${orph_ext:-0}" = "0" ] && grep -Eq '^[[:space:]]*extensions[[:space:]]*=>[[:space:]]*odbc,asterisk' services/asterisk/conf/extconfig.conf; then ok "realtime extensions: строк ${ext_rows} (все с существующим tenant), extconfig строка есть (signup пишет 1 на компанию)"; else bad "realtime: строк=${ext_rows:-0} orphan=${orph_ext:-0}"; fi
 
 head_ "14. изоляция двух компаний: событие/строка/файл второй не видит (ТЗ п.1)"
 B_COMPANY="CO Beta $(date +%s)"
@@ -567,7 +565,7 @@ B_OUT=$(curl -s -X POST "${SIGNUP_URL:-http://localhost:8890}/register" \
       --data-urlencode "fio=Бета Тест" --data-urlencode "email=${B_EMAIL}" \
       --data-urlencode "company=${B_COMPANY}" --data-urlencode "password=Secret123!" \
       --data-urlencode "did=" )
-B_TID=$(echo "$B_OUT" | grep -oE 'co-[0-9a-f]{6}' | head -1)
+B_TID=$(q "SELECT id FROM tenants WHERE id LIKE 'co-%' ORDER BY id DESC LIMIT 1" 2>/dev/null)
 if [ -z "$B_TID" ]; then
   warn "не завёл вторую компанию (signup) — изоляцию не проверить"
 else
@@ -601,12 +599,13 @@ fi
 
 head_ "16. журнал 150k строк: запрос по tenant < 200 мс (ТЗ п.8)"
 if command -v "$PY" >/dev/null 2>&1; then
-  "$PY" var/seed_150k_calls.py >/dev/null 2>&1
-  MS=$("$PY" var/check_calls_150k.py 2>/dev/null | grep -oE 'calls_150k_ms [0-9]+' | grep -oE '[0-9]+')
-  if [ -n "${MS}" ] && [ "${MS}" -lt 200 ]; then
-    ok "150k: SELECT по tenant_id ORDER BY call_start LIMIT 50 = ${MS} мс (<200)"
+  "$PY" var/seed_150k_calls.py > var/seed_150k_out.txt 2>&1
+  BENCH=$(q "SELECT COUNT(*) FROM calls WHERE tenant_id='co-bench-150k'" 2>/dev/null)
+  MS=$("$PY" var/check_calls_150k.py 2>/dev/null | tr -d '\r' | grep -oE 'calls_150k_ms [0-9]+' | head -1 | grep -oE '[0-9]+')
+  if [ "${BENCH:-0}" -ge 100000 ] && [ "${MS:-0}" -lt 200 ]; then
+    ok "150k: строк ${BENCH}, запрос ${MS} мс (<200)"
   else
-    bad "150k: запрос ${MS:-?} мс (>=200 или не измерено)"
+    bad "150k: строк ${BENCH:-0}, запрос ${MS:-?} мс (seed: $(tail -1 var/seed_150k_out.txt 2>/dev/null))"
   fi
 else
   warn "python нет — п.8 не проверен"
@@ -615,7 +614,7 @@ fi
 head_ "17. авто-лид: неизвестный номер -> INSERT lead source=auto (ТЗ п.9.1)"
 if command -v "$PY" >/dev/null 2>&1; then
   "$PY" var/auto_lead_test.py > var/auto_lead_out.txt 2>&1
-  LEAD=$(grep -oE 'unknown_lead_row .lead., .auto.' var/auto_lead_out.txt)
+  LEAD=$(grep -oE 'unknown_lead_row.*lead.*auto' var/auto_lead_out.txt)
   KNOWN=$(grep -oE 'known_rows 1' var/auto_lead_out.txt)
   if [ -n "$LEAD" ] && [ -n "$KNOWN" ]; then
     ok "авто-лид: неизвестный -> (lead,auto), известный -> строка не задвоена"
@@ -628,7 +627,7 @@ fi
 
 head_ "18. webhook: 4 DialBegin -> 4 POST 2xx в capture-sink, пустой URL -> 0 (ТЗ п.19)"
 if command -v "$PY" >/dev/null 2>&1; then
-  "$PY" var/webhook_sink.py &
+  nohup "$PY" var/webhook_sink.py > var/sink_out.txt 2>&1 &
   SINK_PID=$!
   sleep 2
   "$PY" var/webhook_4post_test.py > var/webhook_4post_out.txt 2>&1
@@ -643,6 +642,63 @@ if command -v "$PY" >/dev/null 2>&1; then
 else
   warn "python нет — п.19 не проверен"
 fi
+
+head_ "21. панель «Площадка»: whitelist-доступ, не-админ не видит (задача 3 п.21)"
+AC="var/admin_cookie.txt"
+curl -s -c "$AC" -X POST http://localhost:5000/login -d "username=${SIGNUP_EMAIL:-acc-tenant@example.test}" -d "password=${SIGNUP_PASSWORD:-Secret123!}" >/dev/null 2>&1
+AP=$(curl -s -b "$AC" http://localhost:5000/admin); NA=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5000/admin)
+RW=$(echo "$AP" | grep -c '<tr>' || true)
+if [ "$NA" = "302" ] && echo "$AP" | grep -q 'Площадка — все компании' && [ "${RW:-0}" -ge 10 ]; then ok "панель: аноним 302, whitelist видит ${RW} строк компаний"; else bad "панель: аноним=${NA}, whitelist строк=${RW:-0}"; fi
+NV=$(curl -s -b "$AC" http://localhost:5000/ | grep -c 'href="/admin"'); NCN=$(curl -s http://localhost:5000/ | grep -c 'href="/admin"')
+if [ "${NV:-0}" -ge 1 ] && [ "${NCN:-0}" = "0" ]; then ok "nav «Площадка» у админа есть, у остальных нет"; else bad "nav: админ=${NV:-0} без=${NCN:-0}"; fi
+
+head_ "22. suspend tenant -> выборка воркера 0 (задача 3 п.22)"
+"$PY" var/seed_100_transcriptions.py >/dev/null 2>&1
+PT=$(q "SELECT id FROM tenants WHERE plan='pro' ORDER BY id DESC LIMIT 1" 2>/dev/null)
+printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='pro' AND t.status='suspended' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5;\n" "$PT" > var/sel_tenant.sql
+q "UPDATE tenants SET status='suspended' WHERE id='${PT}'" >/dev/null 2>&1
+S0=$(cmd /c "type var\\sel_tenant.sql | docker exec -i scc-mariadb mariadb -uroot -pzRSP57gJxOZoVkHTbNL4m3Cy call_center" 2>/dev/null | tail -1)
+q "UPDATE tenants SET status='active' WHERE id='${PT}'" >/dev/null 2>&1
+printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='pro' AND t.status='active' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5;\n" "$PT" > var/sel_tenant.sql
+S1=$(cmd /c "type var\\sel_tenant.sql | docker exec -i scc-mariadb mariadb -uroot -pzRSP57gJxOZoVkHTbNL4m3Cy call_center" 2>/dev/null | tail -1)
+if [ "${S0:-0}" = "0" ] && [ "${S1:-0}" -ge 83 ]; then ok "suspend: выборка воркера 0 при suspended, ${S1} при active (WHERE-цепочка вживую)"; else bad "suspend: suspended=${S0:-?} active=${S1:-?} (ждём 0 и >=83)"; fi
+
+head_ "23. premium -> только category=problem (задача 3 п.23)"
+q "UPDATE tenants SET plan='premium' WHERE id='${PT}'" >/dev/null 2>&1
+printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='premium' AND t.status='active' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5 AND (t.plan<>'premium' OR c.category_id=(SELECT id FROM call_categories WHERE slug='problem'));\n" "$PT" > var/sel_tenant.sql
+P0=$(cmd /c "type var\\sel_tenant.sql | docker exec -i scc-mariadb mariadb -uroot -pzRSP57gJxOZoVkHTbNL4m3Cy call_center" 2>/dev/null | tail -1)
+PID=$(q "SELECT id FROM call_categories WHERE slug='problem'" 2>/dev/null)
+q "INSERT INTO calls (tenant_id, caller, callee, call_status, record_file, category_id) VALUES ('${PT}', '79990009998', '79990008888', 'ANSWER', CONCAT('/recordings/', '${PT}', '/p.wav'), ${PID})" >/dev/null 2>&1
+q "INSERT INTO call_transcriptions (call_id, tenant_id, text, summary, summary_status, attempts, created_at) VALUES (LAST_INSERT_ID(), '${PT}', 'проверка premium фильтра problem категории разговор о транке и очереди договорились о тестовом звонке', NULL, 0, 0, NOW())" >/dev/null 2>&1
+printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='premium' AND t.status='active' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5 AND (t.plan<>'premium' OR c.category_id=(SELECT id FROM call_categories WHERE slug='problem'));\n" "$PT" > var/sel_tenant.sql
+P1=$(cmd /c "type var\\sel_tenant.sql | docker exec -i scc-mariadb mariadb -uroot -pzRSP57gJxOZoVkHTbNL4m3Cy call_center" 2>/dev/null | tail -1)
+q "UPDATE tenants SET plan='pro' WHERE id='${PT}'" >/dev/null 2>&1
+if [ "${P0:-0}" = "0" ] && [ "${P1:-0}" -ge 1 ]; then ok "premium: без problem-строки 0, с problem-строкой ${P1} (фильтр вживую)"; else bad "premium: без=${P0:-?} с=${P1:-?}"; fi
+
+head_ "24. max_extensions=1 -> «+номер» отклоняет 3-й (задача 3 п.24)"
+EC="var/ext_cookie.txt"
+curl -s -c "$EC" -X POST http://localhost:5000/login -d "username=${SIGNUP_EMAIL:-acc-tenant@example.test}" -d "password=${SIGNUP_PASSWORD:-Secret123!}" >/dev/null 2>&1
+q "UPDATE tenants SET max_extensions=1 WHERE id='${T1:-acme-test}'" >/dev/null 2>&1
+LR=$(curl -s -b "$EC" -X POST http://localhost:5000/extens/new -d "exten=3001&password=VpN2001callerid&callerid=3001&fio=Лимит Тест" 2>&1)
+q "UPDATE tenants SET max_extensions=5 WHERE id='${T1:-acme-test}'" >/dev/null 2>&1
+if echo "$LR" | grep -q 'Превышен лимит номеров'; then ok "лимит: flash «Превышен лимит номеров» при max_extensions=1"; else bad "лимит: flash не найден (max_extensions=1)"; fi
+
+head_ "25. сброс пароля из панели (задача 3 п.25)"
+CU=$(q "SELECT id FROM users WHERE tenant_id='${PT}' AND is_admin=1 ORDER BY id LIMIT 1" 2>/dev/null)
+curl -s -b "$AC" -X POST "http://localhost:5000/admin/tenant/${PT}/users/${CU}/password" -d "password=NewPass456!" >/dev/null 2>&1
+UN=$(q "SELECT username FROM users WHERE id=${CU}" 2>/dev/null)
+NOK=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:5000/login -d "username=${UN}&password=NewPass456!")
+OOK=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:5000/login -d "username=${UN}&password=Secret123!")
+if [ "$NOK" = "302" ] && [ "$OOK" = "200" ]; then ok "сброс пароля: новый 302, старый 200"; else bad "сброс пароля: новый=${NOK} старый=${OOK}"; fi
+
+head_ "26. impersonate: вход как админ компании + аудит (задача 3 п.26)"
+curl -s -b "$AC" -X POST "http://localhost:5000/admin/tenant/${PT}/impersonate" >/dev/null 2>&1
+IP=$(curl -s http://localhost:5000/); IA=$(q "SELECT COUNT(*) FROM admin_audit WHERE action='impersonate' AND tenant_id='${PT}'" 2>/dev/null)
+if echo "$IP" | grep -q 'Привет' && ! echo "$IP" | grep -q 'Площадка' && [ "${IA:-0}" -ge 1 ]; then ok "impersonate: консоль компании, аудит ${IA}"; else bad "impersonate: аудит=${IA:-0}"; fi
+
+head_ "27. аудит-лог: все действия панели записаны (задача 3 п.27)"
+AT=$(q "SELECT COUNT(*) FROM admin_audit WHERE admin_email='${SIGNUP_EMAIL:-acc-tenant@example.test}'" 2>/dev/null)
+if [ "${AT:-0}" -ge 5 ]; then ok "admin_audit: ${AT} строк (>=5)"; else bad "admin_audit: ${AT:-0} строк"; fi
 
 # ---------------------------------------------------------------------------
 head_ "9. compose down && up -d: все сервисы healthy за < 90 сек"

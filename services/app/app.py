@@ -10,7 +10,7 @@ import time
 
 import redis
 from flask import (
-    Flask, request, render_template, redirect, url_for, flash, jsonify
+    Flask, request, render_template, redirect, url_for, flash, jsonify, session
 )
 from flask_login import (
     LoginManager, current_user, login_user, logout_user, login_required
@@ -25,9 +25,11 @@ from pages.call_log import call_log_bp
 from pages.contacts import contacts_bp
 from pages.report import report_bp
 from pages.health import health_bp
+from pages.auth import PLATFORM_ADMIN_EMAILS
 from pages.inbound import inbound_bp
 from pages.trunks import trunks_bp
 from pages.webphone import webphone_bp
+from pages.admin import admin_bp
 from pages.api import api_bp
 from pages.callout import callout_bp
 
@@ -147,6 +149,10 @@ def login():
             if user and user.check_password(password):
                 logger.debug(f'Logging username: {username}, password: {password}')
                 login_user(user)
+                if username in PLATFORM_ADMIN_EMAILS:
+                    # Администратор площадки (задача 3): видит все компании в
+                    # /admin. Отзыв — убрать email из .env + recreate app.
+                    session['platform_admin'] = True
                 logger.debug(f'Logged username: {username}, password: {password}')
                 return redirect(url_for('index'))
 
@@ -189,6 +195,7 @@ app.register_blueprint(extens_bp)
 app.register_blueprint(categories_bp)
 app.register_blueprint(call_log_bp)
 app.register_blueprint(contacts_bp)
+app.register_blueprint(admin_bp)
 app.register_blueprint(report_bp)
 app.register_blueprint(health_bp)
 app.register_blueprint(inbound_bp)

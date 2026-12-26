@@ -87,6 +87,11 @@
                   </ul>
                </li>
                {% endif %}
+               {% if current_user.is_authenticated and session.get('platform_admin') %}
+               <li class="nav-item">
+                  <a class="nav-link" href="/admin">Площадка</a>
+               </li>
+               {% endif %}
                {% if current_user.is_authenticated %}
                <li class="nav-item">
                   <a class="nav-link" href="{{ url_for('webphone_bp.webphone') }}">Веб-телефон</a>
