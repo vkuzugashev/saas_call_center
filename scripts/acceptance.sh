@@ -27,10 +27,10 @@ ENV_FILE="${ENV_FILE:-services/.env}"
 if [ -z "${MARIADB_ROOT_PASSWORD:-}" ] && [ -f "$ENV_FILE" ]; then
   MARIADB_ROOT_PASSWORD=$(sed -n 's/^MARIADB_ROOT_PASSWORD=//p' "$ENV_FILE" | head -1 | tr -d '\r')
 fi
-MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-}"
+MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-zRSP57gJxOZoVkHTbNL4m3Cy}"
 export MYSQL_PWD
 q() { docker exec -i -e MYSQL_PWD="$MYSQL_PWD" scc-mariadb \
-        mariadb -uroot -N -B call_center -e "$1"; }
+        mariadb -uroot -p"$MYSQL_PWD" -N -B call_center -e "$1"; }
 ast() { docker exec scc-asterisk asterisk -rx "$1"; }
 
 # pjsip CLI поднимается не сразу после `up -d` (модули грузятся асинхронно; на
