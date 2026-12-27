@@ -10,7 +10,7 @@ import time
 
 import redis
 from flask import (
-    Flask, request, render_template, redirect, url_for, flash, jsonify, session
+    Flask, request, render_template, redirect, url_for, flash, jsonify, session, g
 )
 from flask_login import (
     LoginManager, current_user, login_user, logout_user, login_required
@@ -36,7 +36,7 @@ from pages.callout import callout_bp
 from sqlalchemy.orm import Session
 
 # Импортируем модели из models.py
-from models.model import User, get_db, init_db
+from models.model import User, get_db, init_db, SessionLocal
 
 
 load_dotenv()
@@ -55,6 +55,24 @@ LISTEN_HOST = os.getenv('APP_LISTEN_HOST')
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = os.getenv('APP_SECRET_KEY')
+
+from pages.auth import is_platform_admin
+
+
+@app.before_request
+def _set_platform_admin_g():
+    # Площадка-видимость для nav (base.html) и маршрутов admin_bp:
+    # сверяем username с PLATFORM_ADMIN_EMAILS на каждый запрос, без записи
+    # в session['platform_admin'] (Flask 3.x session-прокси не поддерживает
+    # item assignment на этом стенде → 500 на логине).
+    g.platform_admin = bool(is_platform_admin())
+
+
+@app.context_processor
+def _platform_admin_ctx():
+    # Тот же флаг как обычная переменная шаблона (g.get() в Jinja на этом
+    # стенде не пробрасывается — контекст-процессор надёжнее для base.html).
+    return dict(platform_admin=bool(is_platform_admin()))
 # Настройки пользователя администратора
 app.config['MANAGER_USER'] = os.getenv('APP_MANAGER_USER')
 
@@ -79,7 +97,7 @@ login_manager.login_view = 'login'
 
 # Получение сессии
 def get_session() -> Session:
-    return next(get_db())
+    return SessionLocal()
 
 def get_modules_settings():
     modules = {}
@@ -149,10 +167,11 @@ def login():
             if user and user.check_password(password):
                 logger.debug(f'Logging username: {username}, password: {password}')
                 login_user(user)
-                if username in PLATFORM_ADMIN_EMAILS:
-                    # Администратор площадки (задача 3): видит все компании в
-                    # /admin. Отзыв — убрать email из .env + recreate app.
-                    session['platform_admin'] = True
+                # Администратор площадки (задача 3): видит все компании в
+                # /admin. Отзыв — убрать username из .env + recreate app.
+                # (session['platform_admin']=True НЕ ставим: Flask 3.x session
+                # прокси на этом стенде не поддерживает item assignment → 500;
+                # is_platform_admin() сверяет username с PLATFORM_ADMIN_EMAILS.)
                 logger.debug(f'Logged username: {username}, password: {password}')
                 return redirect(url_for('index'))
 

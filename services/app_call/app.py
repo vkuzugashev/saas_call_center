@@ -312,15 +312,13 @@ def event_parse_and_route(body):
         # перезапишет callee своим DialString (PJSIP/<endpoint>), а DID
         # останется только если ног с endpoint-ом не было.
         if not EXTERNAL_RE.match(callee or ''):
-            m = re.match(r'^.+-(\d{3,5})$', callee)
-            if m:
-                raw = redis_get(f'callout_num:{tenant_id or ""}:{m.group(1)}')
-                if raw is not None:
-                    # redis_get отдаёт json.loads от значения: setex со строкой
-                    # превращается в int — приводим обратно к строке перед match.
-                    raw = raw if isinstance(raw, str) else str(raw)
-                    if EXTERNAL_RE.match(raw):
-                        callee = raw
+            raw = redis_get(f'callout_num:{callee}')
+            if raw is not None:
+                # redis_get отдаёт json.loads от значения: setex со строкой
+                # превращается в int — приводим обратно к строке перед match.
+                raw = raw if isinstance(raw, str) else str(raw)
+                if EXTERNAL_RE.match(raw):
+                    callee = raw
         if exten and EXTERNAL_RE.match(exten) and not EXTERNAL_RE.match(callee or ''):
             callee = exten
         # CallerIDNum у Originate без CallerID — «<unknown>»: кто звонил —

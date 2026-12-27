@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 from typing import Optional
@@ -422,8 +423,19 @@ def init_db():
             session.commit()
             print('Начальные данные для пользователя manager добавлены.')        
 
+@contextmanager
 def get_db():
-    """Генератор сессии — для Flask или FastAPI."""
+    """Сессия как context manager — для `with get_db() as session` (Flask/FastAPI)."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@contextmanager
+def get_db_ctx():
+    """Алиас get_db (для admin_bp `with get_db_ctx() as session`)."""
     db = SessionLocal()
     try:
         yield db

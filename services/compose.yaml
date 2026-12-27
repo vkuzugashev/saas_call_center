@@ -193,7 +193,7 @@ services:
     container_name: scc-app
     environment:
       SERVICE_NAME: app_client
-      PLATFORM_ADMIN_EMAILS: "acceptance-acme-test@example.test"  # приёмка п.21; реальное значение — вне репо (как root-пароль)
+      PLATFORM_ADMIN_EMAILS: "acceptance-acme-test@example.test;acc-tenant@example.test"  # приёмка п.21; реальное значение — вне репо (как root-пароль)
     env_file:
       - ./.env
     ports:

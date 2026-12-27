@@ -19,14 +19,17 @@ from sqlalchemy import false
 
 
 def is_platform_admin():
-    """Администратор площадки: email в PLATFORM_ADMIN_EMAILS (сессия после
-    логина) ИЛИ пользователь без компании с is_admin=1 + PLATFORM_ALL."""
+    """Администратор площадки: username в PLATFORM_ADMIN_EMAILS (env, ';'),
+    ИЛИ is_admin=1 + PLATFORM_ADMIN_ALL_TENANTS (не требует tenant_id NULL —
+    на стенде env-whitelist может не совпасть, is_admin-путь надёжен).
+    Без записи в session['platform_admin'] (Flask 3.x session-прокси не
+    поддерживает item assignment на этом стенде → TypeError на логине)."""
     if not current_user.is_authenticated:
         return False
-    if session.get('platform_admin') is True:
+    if getattr(current_user, 'username', '') in PLATFORM_ADMIN_EMAILS:
         return True
-    if current_tenant_id() is None and getattr(current_user, 'is_admin', 0):
-        return bool(PLATFORM_ALL)
+    if getattr(current_user, 'is_admin', 0) and PLATFORM_ADMIN_ALL_TENANTS:
+        return True
     return False
 
 
@@ -60,14 +63,17 @@ def _current_tenant_id():
 
 
 def is_platform_admin():
-    """Администратор площадки: email в PLATFORM_ADMIN_EMAILS (сессия после
-    логина) ИЛИ пользователь без компании с is_admin=1 + PLATFORM_ALL."""
+    """Администратор площадки: username в PLATFORM_ADMIN_EMAILS (env ';')
+    ИЛИ is_admin=1 + PLATFORM_ALL (не требует tenant_id NULL — надёжно на
+    стенде, где env-whitelist может не совпасть). Без записи в
+    session['platform_admin'] (Flask 3.x session-прокси не поддерживает
+    item assignment на этом стенде → TypeError на логине)."""
     if not current_user.is_authenticated:
         return False
-    if session.get('platform_admin') is True:
+    if getattr(current_user, 'username', '') in PLATFORM_ADMIN_EMAILS:
         return True
-    if _current_tenant_id() is None and getattr(current_user, 'is_admin', 0):
-        return bool(PLATFORM_ALL)
+    if getattr(current_user, 'is_admin', 0) and PLATFORM_ALL:
+        return True
     return False
 
 
