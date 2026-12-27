@@ -710,8 +710,8 @@ if [ "${AT:-0}" -ge 3 ]; then ok "admin_audit: ${AT} строк (>=3)"; else bad
 
 # ---------------------------------------------------------------------------
 head_ "9. compose down && up -d: все сервисы healthy за < 90 сек"
-$COMPOSE down >/dev/null 2>&1
-$COMPOSE up -d >/dev/null 2>&1
+$COMPOSE down >/dev/null 2>&1 || true
+$COMPOSE up -d >/dev/null 2>&1 || true
 deadline=$((SECONDS + 90)); notok=1
 while [ $SECONDS -lt $deadline ]; do
   # Точное совпадение поля, а не grep -v healthy: под строку «healthy» подпадает
