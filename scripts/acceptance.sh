@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+﻿#!/usr/bin/env bash
 # ============================================================================
 # Приёмка по ТЗ п.11 и п.19-п.20 — 21 пункт. Без любого из них работа не сдаётся.
 #
@@ -661,22 +661,22 @@ docker stop scc-app_summary >/dev/null 2>&1 || true
 "$PY" var/seed_100_transcriptions.py > var/seed_100_out.txt 2>&1
 PT=$(grep 'pro_tenant' var/seed_100_out.txt | awk '{print $2}')
 PT=${PT:-$(q "SELECT id FROM tenants WHERE plan='pro' ORDER BY id DESC LIMIT 1" 2>/dev/null)}
-printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='pro' AND t.status='suspended' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5;\n" "$PT" > var/sel_tenant.sql
+printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='pro' AND t.status <> 'suspended' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5;\n" "$PT" > var/sel_tenant.sql
 q "UPDATE tenants SET status='suspended' WHERE id='${PT}'" >/dev/null 2>&1
 S0=$(cat var/sel_tenant.sql | docker exec -i scc-mariadb mariadb -uroot -p"$MYSQL_PWD" call_center 2>/dev/null | tail -1)
 q "UPDATE tenants SET status='active' WHERE id='${PT}'" >/dev/null 2>&1
-printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='pro' AND t.status='active' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5;\n" "$PT" > var/sel_tenant.sql
+printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='pro' AND t.status <> 'suspended' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5;\n" "$PT" > var/sel_tenant.sql
 S1=$(cat var/sel_tenant.sql | docker exec -i scc-mariadb mariadb -uroot -p"$MYSQL_PWD" call_center 2>/dev/null | tail -1)
 if [ "${S0:-0}" = "0" ] && [ "${S1:-0}" -ge 83 ]; then ok "suspend: выборка воркера 0 при suspended, ${S1} при active (WHERE-цепочка вживую)"; else bad "suspend: suspended=${S0:-?} active=${S1:-?} (ждём 0 и >=83)"; fi
 
 head_ "23. premium -> только category=problem (задача 3 п.23)"
 q "UPDATE tenants SET plan='premium' WHERE id='${PT}'" >/dev/null 2>&1
-printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='premium' AND t.status='active' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5 AND (t.plan<>'premium' OR c.category_id=(SELECT id FROM call_categories WHERE slug='problem'));\n" "$PT" > var/sel_tenant.sql
+printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='premium' AND t.status <> 'suspended' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5 AND (t.plan<>'premium' OR c.category_id=(SELECT id FROM call_categories WHERE slug='problem'));\n" "$PT" > var/sel_tenant.sql
 P0=$(cat var/sel_tenant.sql | docker exec -i scc-mariadb mariadb -uroot -p"$MYSQL_PWD" call_center 2>/dev/null | tail -1)
 PID=$(q "SELECT id FROM call_categories WHERE slug='problem'" 2>/dev/null)
-q "INSERT INTO calls (tenant_id, caller, callee, call_status, record_file, category_id) VALUES ('${PT}', '79990009998', '79990008888', 'ANSWER', CONCAT('/recordings/', '${PT}', '/p.wav'), ${PID})" >/dev/null 2>&1
+q "INSERT INTO calls (tenant_id, caller, callee, call_status, record_file, call_start, category_id) VALUES ('${PT}', '79990009998', '79990008888', 'ANSWER', CONCAT('/recordings/', '${PT}', '/p.wav'), NOW(), ${PID})" >/dev/null 2>&1
 q "INSERT INTO call_transcriptions (call_id, tenant_id, text, summary, summary_status, attempts, created_at) VALUES (LAST_INSERT_ID(), '${PT}', 'проверка premium фильтра problem категории разговор о транке и очереди договорились о тестовом звонке', NULL, 0, 0, NOW())" >/dev/null 2>&1
-printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='premium' AND t.status='active' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5 AND (t.plan<>'premium' OR c.category_id=(SELECT id FROM call_categories WHERE slug='problem'));\n" "$PT" > var/sel_tenant.sql
+printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='premium' AND t.status <> 'suspended' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5 AND (t.plan<>'premium' OR c.category_id=(SELECT id FROM call_categories WHERE slug='problem'));\n" "$PT" > var/sel_tenant.sql
 P1=$(cat var/sel_tenant.sql | docker exec -i scc-mariadb mariadb -uroot -p"$MYSQL_PWD" call_center 2>/dev/null | tail -1)
 q "UPDATE tenants SET plan='pro' WHERE id='${PT}'" >/dev/null 2>&1
 docker start scc-app_summary >/dev/null 2>&1 || true
@@ -687,7 +687,7 @@ EC="var/ext_cookie.txt"
 curl -s -c "$EC" -X POST http://localhost:5000/login -d "username=${SIGNUP_EMAIL:-acc-tenant@example.test}" -d "password=${SIGNUP_PASSWORD:-Secret123!}" >/dev/null 2>&1
 T1=$(q "SELECT tenant_id FROM users WHERE username='${SIGNUP_EMAIL:-acc-tenant@example.test}'" 2>/dev/null)
 q "UPDATE tenants SET max_extensions=1 WHERE id='${T1:-acme-test}'" >/dev/null 2>&1
-LR=$(curl -s -b "$EC" -X POST http://localhost:5000/extens/new -d "exten=3001&password=VpN2001callerid&callerid=3001&fio=Лимит Тест" 2>&1)
+LR=$(curl -s -b "$EC" -L -X POST http://localhost:5000/extens/new -d "exten=3001&password=VpN2001callerid&callerid=3001&fio=Лимит Тест" 2>&1)
 q "UPDATE tenants SET max_extensions=5 WHERE id='${T1:-acme-test}'" >/dev/null 2>&1
 if echo "$LR" | grep -q 'Превышен лимит номеров'; then ok "лимит: flash «Превышен лимит номеров» при max_extensions=1"; else bad "лимит: flash не найден (max_extensions=1)"; fi
 
