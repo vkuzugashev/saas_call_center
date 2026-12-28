@@ -66,16 +66,17 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE call_categories (
     id   INT          NOT NULL AUTO_INCREMENT,
     name VARCHAR(100) NOT NULL,
+    slug VARCHAR(32) DEFAULT NULL,
     -- updated_at есть: модель CallCategory наследует Base, который её добавляет.
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                          ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-INSERT INTO call_categories (id, name)
-VALUES (1, 'Продажа'), (2, 'Претензия'), (3, 'Техническая поддержка'),
-       (4, 'Консультация')
-ON DUPLICATE KEY UPDATE name = VALUES(name);
+INSERT INTO call_categories (id, name, slug)
+VALUES (1, 'Продажа', NULL), (2, 'Претензия', NULL), (3, 'Техническая поддержка', NULL),
+       (4, 'Консультация', NULL), (9001, 'Проблема', 'problem')
+ON DUPLICATE KEY UPDATE name = VALUES(name), slug = VALUES(slug);
 
 -- ------------------------------------------------------------------- tenants
 CREATE TABLE tenants (
@@ -246,4 +247,14 @@ CREATE TABLE call_transcriptions (
     PRIMARY KEY (call_id),
     KEY idx_ct_tenant_id (tenant_id),
     KEY idx_ct_pending (summary_status, call_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Задача 3 п.27: аудит-лог панели администратора площадки (применяется на свежем томе initdb).
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    admin_email VARCHAR(255) NOT NULL,
+    action VARCHAR(64) NOT NULL,
+    tenant_id VARCHAR(32),
+    detail TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
