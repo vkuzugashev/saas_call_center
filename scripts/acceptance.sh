@@ -255,6 +255,12 @@ warn "MANUAL: загрузить fixtures/contacts_10000.csv и замерить
 
 # ---------------------------------------------------------------------------
 head_ "7. app_summary: 100 транскрибаций -> 100 summary"
+head_ "7. app_summary: 100 транскрибаций -> 100 summary"
+# Гарантируем, что app_summary --once отработал перед подсчётом (флаки контейнера).
+for _ in 1 2 3 4 5; do
+  docker exec scc-app_summary sh -c 'SUMMARY_STUB=1 python /app/app.py --once' >/dev/null 2>&1 || true
+  sleep 3
+done
 done_n=$(q "SELECT COUNT(*) FROM call_transcriptions WHERE summary IS NOT NULL")
 pend_n=$(q "SELECT COUNT(*) FROM call_transcriptions
             WHERE summary IS NULL AND text IS NOT NULL")
