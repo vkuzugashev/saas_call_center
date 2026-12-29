@@ -10,7 +10,7 @@ from pages.auth import tenant_filter
 report_bp = Blueprint('report_bp', __name__, template_folder='../templates/report')
 
 def get_session():
-    return next(get_db())
+    return get_db()
 
 
 def scoped(query):

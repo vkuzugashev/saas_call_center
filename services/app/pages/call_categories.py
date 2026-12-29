@@ -7,7 +7,7 @@ from pages.auth import admin_required
 categories_bp = Blueprint('categories_bp', __name__, template_folder='../templates/call_categories')
 
 def get_session():
-    return next(get_db())
+    return get_db()
 
 @categories_bp.route('/call_categories', methods=['GET', 'POST'])
 @login_required

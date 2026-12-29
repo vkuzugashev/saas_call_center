@@ -695,7 +695,7 @@ EC="var/ext_cookie.txt"
 curl -s -c "$EC" -X POST http://localhost:5000/login -d "username=${SIGNUP_EMAIL:-acc-tenant@example.test}" -d "password=${SIGNUP_PASSWORD:-Secret123!}" >/dev/null 2>&1
 T1=$(q "SELECT tenant_id FROM users WHERE username='${SIGNUP_EMAIL:-acc-tenant@example.test}'" 2>/dev/null)
 q "UPDATE tenants SET max_extensions=1 WHERE id='${T1:-acme-test}'" >/dev/null 2>&1
-LR=$(curl -s -b "$EC" -L -X POST http://localhost:5000/extens/new -d "exten=3001&password=VpN2001callerid&callerid=3001&fio=Лимит Тест" 2>&1)
+LR=$(curl -s -b "$EC" -L -X POST http://localhost:5000/extens/new -d "exten=3001&username=u3001&password=VpN2001callerid&callerid=3001&fio=Лимит Тест" 2>&1)
 q "UPDATE tenants SET max_extensions=5 WHERE id='${T1:-acme-test}'" >/dev/null 2>&1
 if echo "$LR" | grep -q 'Превышен лимит номеров'; then ok "лимит: flash «Превышен лимит номеров» при max_extensions=1"; else bad "лимит: flash не найден (max_extensions=1)"; fi
 

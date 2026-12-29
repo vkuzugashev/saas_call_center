@@ -11,7 +11,7 @@ users / admin_audit (realtime читает при звонке, воркеры �
 """
 import logging
 
-from flask import Blueprint, flash, redirect, render_template, request, url_for
+from flask import Blueprint, flash, redirect, render_template, request, session as flask_session, url_for
 from flask_login import current_user, login_required, login_user
 from sqlalchemy import text
 from werkzeug.security import generate_password_hash
@@ -236,12 +236,13 @@ def admin_impersonate(tid):
             flash('В компании нет администратора для входа', 'warning')
             return redirect(url_for('admin_bp.admin_tenant', tid=tid))
         admin_email = current_user.username
-        target = session.get(User, int(row['id']))
+        target = session.get(User, int(row[0]))
+        target_username = target.username
         login_user(target)
-        session.pop('platform_admin', None)
+        flask_session.pop('platform_admin', None)
         _audit(session, admin_email, 'impersonate', tid,
-               f'вход как {target.username} (tenant {tid})')
-    flash(f'Вход как {target.username} (компания {tid}). Выход — обычный /logout.',
+               f'вход как {target_username} (tenant {tid})')
+    flash(f'Вход как {target_username} (компания {tid}). Выход — обычный /logout.',
           'success')
     return redirect(url_for('index'))
 

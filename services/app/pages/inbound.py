@@ -56,7 +56,7 @@ def inbound():
               'danger')
         return redirect(url_for('index'))
 
-    with next(get_db()) as session:
+    with get_db() as session:
         cfg = session.get(TenantInboundConfig, tid)
         if cfg is None:
             # Компанию создала не регистрация (legacy-данные) — заводим

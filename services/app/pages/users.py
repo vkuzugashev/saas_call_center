@@ -17,7 +17,7 @@ users_bp = Blueprint('users_bp', __name__, template_folder='../templates/users')
 logger = logging.getLogger("users")
 
 def get_session():
-    return next(get_db())
+    return get_db()
 
 
 def tenant_id():

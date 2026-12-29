@@ -48,7 +48,7 @@ def callout():
     # мог быть любым, и без этого запроса оператор набрал бы чужой endpoint.
     # get_db() — генератор, а не контекст-менеджер: `with get_db()` падает
     # TypeError на первом же запросе. Сеанс берут через next(...), как везде.
-    with next(get_db()) as session:
+    with get_db() as session:
         own = session.query(TenantExtension).filter(
             TenantExtension.tenant_id == tid,
             TenantExtension.exten == exten,

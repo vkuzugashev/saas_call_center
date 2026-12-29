@@ -54,7 +54,7 @@ AOR_TEMPLATE = {'max_contacts': 1, 'remove_existing': 'yes',
 
 
 def get_session():
-    return next(get_db())
+    return get_db()
 
 
 def tenant_id():

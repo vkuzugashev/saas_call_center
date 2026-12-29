@@ -47,7 +47,7 @@ def _page(new_token=None):
     tenant, webhook = ({'has_token': False, 'created_at': None},
                        {'url': '', 'ev_start': 1, 'ev_end': 1, 'ev_missed': 1,
                         'ev_lead': 1})
-    with next(get_db()) as session:
+    with get_db() as session:
         tenant, webhook = _snapshot(session, tenant_id())
 
     return render_template('settings.html',
@@ -98,7 +98,7 @@ def rotate_api_token():
               'нет — войдите администратором компании.', 'warning')
         return redirect(url_for('settings_bp.settings'))
 
-    with next(get_db()) as session:
+    with get_db() as session:
         token, error = issue_api_token(session, tid)
         if error:
             session.rollback()
@@ -134,7 +134,7 @@ def save_webhook():
     flags = {name: int(bool(request.form.get(name)))
              for name in ('ev_start', 'ev_end', 'ev_missed', 'ev_lead')}
 
-    with next(get_db()) as session:
+    with get_db() as session:
         row = session.query(TenantWebhook).filter(
             TenantWebhook.tenant_id == tid).first()
         if row is None:

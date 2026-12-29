@@ -42,7 +42,7 @@ def tenant_id():
 @admin_required
 def trunks():
     tid = tenant_id()
-    with next(get_db()) as session:
+    with get_db() as session:
         rows = (session.query(TenantExtension, TrunkProvider)
                 .join(TrunkProvider,
                       TenantExtension.provider_id == TrunkProvider.id)
@@ -87,7 +87,7 @@ def add_trunk():
     if not re.match(r'^\+?\d{7,15}$', did):
         errors.append('Городской номер — только цифры, 7-15 знаков.')
 
-    with next(get_db()) as session:
+    with get_db() as session:
         provider = session.get(TrunkProvider, provider_id) if provider_id else None
         if provider is None or not provider.active:
             errors.append('Такого провайдера в справочнике нет — добавьте его '
@@ -154,7 +154,7 @@ def add_trunk():
 @admin_required
 def delete_trunk(endpoint_id):
     tid = tenant_id()
-    with next(get_db()) as session:
+    with get_db() as session:
         row = (session.query(TenantExtension)
                .filter(TenantExtension.tenant_id == tid,
                        TenantExtension.endpoint_id == endpoint_id,

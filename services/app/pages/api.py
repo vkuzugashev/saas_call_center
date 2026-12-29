@@ -123,7 +123,7 @@ def _authenticate():
     if not tenant_id:
         return None, _denied('в токене нет компании')
 
-    with next(get_db()) as session:
+    with get_db() as session:
         row = session.query(Tenant.api_token_hash).filter(
             Tenant.id == tenant_id).first()
 
@@ -242,7 +242,7 @@ def api_contacts_import():
     if not rows:
         return jsonify({'inserted': 0, 'updated': 0, 'skipped': skipped}), 200
 
-    with next(get_db()) as session:
+    with get_db() as session:
         inserted = _upsert_contacts(session, rows)
         session.commit()
     updated = len(rows) - inserted
@@ -302,7 +302,7 @@ def api_contacts_export():
     search = request.args.get('search') or None
     as_csv = _wants_csv()
 
-    with next(get_db()) as session:
+    with get_db() as session:
         if as_csv:
             text, count = contacts_csv(session, tenant_id,
                                        contact_type=ctype, search=search)
@@ -345,7 +345,7 @@ def api_calls_export():
             return jsonify({'error': 'contact_id должен быть числом'}), 400
     as_csv = _wants_csv()
 
-    with next(get_db()) as session:
+    with get_db() as session:
         if as_csv:
             text, count = calls_csv(session, tenant_id, **filters)
         else:

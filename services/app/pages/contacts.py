@@ -19,7 +19,7 @@ CSV_HEADER = ['name', 'phone', 'email', 'tags']
 
 
 def get_session():
-    return next(get_db())
+    return get_db()
 
 
 def tenant_id():
