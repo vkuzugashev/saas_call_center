@@ -695,7 +695,9 @@ EC="var/ext_cookie.txt"
 curl -s -c "$EC" -X POST http://localhost:5000/login -d "username=${SIGNUP_EMAIL:-acc-tenant@example.test}" -d "password=${SIGNUP_PASSWORD:-Secret123!}" >/dev/null 2>&1
 T1=$(q "SELECT tenant_id FROM users WHERE username='${SIGNUP_EMAIL:-acc-tenant@example.test}'" 2>/dev/null)
 q "UPDATE tenants SET max_extensions=1 WHERE id='${T1:-acme-test}'" >/dev/null 2>&1
+q "INSERT IGNORE INTO tenant_extensions (tenant_id,exten,endpoint_id,username,password,callerid,fio) VALUES ('${T1:-acme-test}','3000','${T1:-acme-test}-3000','u3000','VpN2001callerid','3000','Preseed')" >/dev/null 2>&1
 LR=$(curl -s -b "$EC" -L -X POST http://localhost:5000/extens/new -d "exten=3001&username=u3001&password=VpN2001callerid&callerid=3001&fio=Лимит Тест" 2>&1)
+q "DELETE FROM tenant_extensions WHERE tenant_id='${T1:-acme-test}' AND exten='3000'" >/dev/null 2>&1
 q "UPDATE tenants SET max_extensions=5 WHERE id='${T1:-acme-test}'" >/dev/null 2>&1
 if echo "$LR" | grep -q 'Превышен лимит номеров'; then ok "лимит: flash «Превышен лимит номеров» при max_extensions=1"; else bad "лимит: flash не найден (max_extensions=1)"; fi
 
@@ -709,7 +711,7 @@ if [ "$NOK" = "302" ] && [ "$OOK" = "200" ]; then ok "сброс пароля: �
 
 head_ "26. impersonate: вход как админ компании + аудит (задача 3 п.26)"
 curl -s -b "$AC" -X POST "http://localhost:5000/admin/tenant/${PT}/impersonate" >/dev/null 2>&1
-IP=$(curl -s http://localhost:5000/); IA=$(q "SELECT COUNT(*) FROM admin_audit WHERE action='impersonate' AND tenant_id='${PT}'" 2>/dev/null)
+IP=$(curl -s -b "$AC" http://localhost:5000/); IA=$(q "SELECT COUNT(*) FROM admin_audit WHERE action='impersonate' AND tenant_id='${PT}'" 2>/dev/null)
 if echo "$IP" | grep -q 'Привет' && ! echo "$IP" | grep -q 'Площадка' && [ "${IA:-0}" -ge 1 ]; then ok "impersonate: консоль компании, аудит ${IA}"; else bad "impersonate: аудит=${IA:-0}"; fi
 
 head_ "27. аудит-лог: все действия панели записаны (задача 3 п.27)"
