@@ -234,6 +234,20 @@ CREATE TABLE call_transcriptions (
     call_id        BIGINT UNSIGNED NOT NULL,
     tenant_id      VARCHAR(32)     NOT NULL,
     text           MEDIUMTEXT      DEFAULT NULL,
+    dialog         MEDIUMTEXT      DEFAULT NULL,
+    summary        MEDIUMTEXT      DEFAULT NULL,
+    summary_requested TINYINT(1)   NOT NULL DEFAULT 0,
+    summary_status TINYINT         NOT NULL DEFAULT 0,   -- 0 ждёт, 1 готово, -1 ошибка
+    -- Счётчик неудач: без него звонок, на который LLM отвечает ошибкой,
+    -- будет перебираться воркером бесконечно и вытеснит остальные.
+    attempts       TINYINT         NOT NULL DEFAULT 0,
+    created_at     DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at     DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                   ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (call_id),
+    KEY idx_ct_tenant_id (tenant_id),
+    KEY idx_ct_pending (summary_status, call_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ТЗ п.5.1/6.1: диалплан в realtime (таблица extensions, читается при звонке, reload не нужен).
 -- Строки пишет signup (1 строка на компанию) и экран «Входящий звонок». Свежий том initdb без этой
@@ -250,20 +264,6 @@ CREATE TABLE IF NOT EXISTS extensions (
     UNIQUE KEY uq_extensions_ctx_exten_prio (context, exten, priority),
     KEY idx_extensions_tenant (tenant_id),
     KEY idx_extensions_context (context)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-    dialog         MEDIUMTEXT      DEFAULT NULL,
-    summary        MEDIUMTEXT      DEFAULT NULL,
-    summary_requested TINYINT(1)   NOT NULL DEFAULT 0,
-    summary_status TINYINT         NOT NULL DEFAULT 0,   -- 0 ждёт, 1 готово, -1 ошибка
-    -- Счётчик неудач: без него звонок, на который LLM отвечает ошибкой,
-    -- будет перебираться воркером бесконечно и вытеснит остальные.
-    attempts       TINYINT         NOT NULL DEFAULT 0,
-    created_at     DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at     DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP
-                                   ON UPDATE CURRENT_TIMESTAMP,
-    PRIMARY KEY (call_id),
-    KEY idx_ct_tenant_id (tenant_id),
-    KEY idx_ct_pending (summary_status, call_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Задача 3 п.27: аудит-лог панели администратора площадки (применяется на свежем томе initdb).

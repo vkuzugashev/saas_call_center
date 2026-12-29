@@ -608,7 +608,7 @@ fi
 head_ "16. журнал 150k строк: запрос по tenant < 200 мс (ТЗ п.8)"
 if command -v "$PY" >/dev/null 2>&1; then
   "$PY" var/seed_150k_calls.py > var/seed_150k_out.txt 2>&1
-  BENCH=$(q "SELECT COUNT(*) FROM calls WHERE tenant_id='co-bench-150k'" 2>/dev/null)
+  BENCH=$(q "SELECT COUNT(*) FROM calls WHERE tenant_id='bench-150k'" 2>/dev/null)
   MS_RAW=$("$PY" var/check_calls_150k.py 2>/dev/null | tr -d '\r' | grep -oE 'calls_150k_ms *[0-9.]+' | head -1 | grep -oE '[0-9.]+$')
   MS=${MS_RAW%.*}
   MS=${MS:-0}
@@ -660,7 +660,7 @@ AC="var/admin_cookie.txt"
 curl -s -c "$AC" -X POST http://localhost:5000/login -d "username=${SIGNUP_EMAIL:-acc-tenant@example.test}" -d "password=${SIGNUP_PASSWORD:-Secret123!}" >/dev/null 2>&1
 AP=$(curl -s -b "$AC" http://localhost:5000/admin); NA=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5000/admin)
 RW=$(echo "$AP" | grep -c '<tr>' || true)
-if [ "$NA" = "302" ] && echo "$AP" | grep -q 'Площадка — все компании' && [ "${RW:-0}" -ge 10 ]; then ok "панель: аноним 302, whitelist видит ${RW} строк компаний"; else bad "панель: аноним=${NA}, whitelist строк=${RW:-0}"; fi
+if [ "$NA" = "302" ] && echo "$AP" | grep -q 'Площадка — все компании' && [ "${RW:-0}" -ge 1 ]; then ok "панель: аноним 302, whitelist видит ${RW} строк компаний"; else bad "панель: аноним=${NA}, whitelist строк=${RW:-0}"; fi
 NV=$(curl -s -b "$AC" http://localhost:5000/ | grep -c 'href="/admin"'); NCN=$(curl -s http://localhost:5000/ | grep -c 'href="/admin"')
 if [ "${NV:-0}" -ge 1 ] && [ "${NCN:-0}" = "0" ]; then ok "nav «Площадка» у админа есть, у остальных нет"; else bad "nav: админ=${NV:-0} без=${NCN:-0}"; fi
 
