@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}{{ tenant.name }} — очередь{% endblock %}
+{% block content %}
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — очередь</h2>
+
+{% if edit or new %}
+<form method="post" action="{{ url_for('admin_bp.admin_tenant_queue_new' if new else 'admin_bp.admin_tenant_queue_edit', tid=tenant.id, qname=edit.name if edit else '') }}">
+  <div class="row g-3">
+    <div class="col-md-4">
+      <label class="form-label" for="name">Имя очереди *</label>
+      <input class="form-control" id="name" name="name" required pattern="[A-Za-z0-9_-]{1,64}"
+             value="{{ edit.name if edit else '' }}">
+    </div>
+    <div class="col-md-4">
+      <label class="form-label" for="strategy">Стратегия</label>
+      <select class="form-select" id="strategy" name="strategy">
+        <option value="">— по умолчанию —</option>
+        {% for s in ['ringall', 'leastrecent', 'fewestcalls', 'random', 'rrmemory', 'linear', 'wrandom'] %}
+          <option value="{{ s }}" {% if edit and edit.strategy == s %}selected{% endif %}>{{ s }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="col-md-2">
+      <label class="form-label" for="maxlen">maxlen</label>
+      <input class="form-control" id="maxlen" name="maxlen" type="number" min="0"
+             value="{{ edit.maxlen if edit else '' }}">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label" for="timeout">timeout</label>
+      <input class="form-control" id="timeout" name="timeout" type="number" min="0"
+             value="{{ edit.timeout if edit else '' }}">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label" for="retry">retry</label>
+      <input class="form-control" id="retry" name="retry" type="number" min="0"
+             value="{{ edit.retry if edit else '' }}">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label" for="wrapuptime">wrapuptime</label>
+      <input class="form-control" id="wrapuptime" name="wrapuptime" type="number" min="0"
+             value="{{ edit.wrapuptime if edit else '' }}">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label" for="weight">weight</label>
+      <input class="form-control" id="weight" name="weight" type="number" min="0"
+             value="{{ edit.weight if edit else '' }}">
+    </div>
+    <div class="col-md-4">
+      <label class="form-label" for="context">context</label>
+      <input class="form-control" id="context" name="context" value="{{ edit.context if edit else '' }}">
+    </div>
+    <div class="col-md-4">
+      <label class="form-label" for="musicclass">musicclass</label>
+      <input class="form-control" id="musicclass" name="musicclass" value="{{ edit.musicclass if edit else '' }}">
+    </div>
+    <div class="col-md-4">
+      <label class="form-label" for="announce">announce</label>
+      <input class="form-control" id="announce" name="announce" value="{{ edit.announce if edit else '' }}">
+    </div>
+    <div class="col-md-3">
+      <label class="form-label" for="autofill">autofill</label>
+      <select class="form-select" id="autofill" name="autofill">
+        <option value="">—</option>
+        {% for v in ['yes', 'no'] %}<option value="{{ v }}" {% if edit and edit.autofill == v %}selected{% endif %}>{{ v }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-md-3">
+      <label class="form-label" for="ringinuse">ringinuse</label>
+      <select class="form-select" id="ringinuse" name="ringinuse">
+        <option value="">—</option>
+        {% for v in ['yes', 'no'] %}<option value="{{ v }}" {% if edit and edit.ringinuse == v %}selected{% endif %}>{{ v }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-md-3">
+      <label class="form-label" for="joinempty">joinempty</label>
+      <select class="form-select" id="joinempty" name="joinempty">
+        <option value="">—</option>
+        {% for v in ['yes', 'no', 'strict', 'loose'] %}<option value="{{ v }}" {% if edit and edit.joinempty == v %}selected{% endif %}>{{ v }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-md-3">
+      <label class="form-label" for="leavewhenempty">leavewhenempty</label>
+      <select class="form-select" id="leavewhenempty" name="leavewhenempty">
+        <option value="">—</option>
+        {% for v in ['yes', 'no', 'strict', 'loose'] %}<option value="{{ v }}" {% if edit and edit.leavewhenempty == v %}selected{% endif %}>{{ v }}</option>{% endfor %}
+      </select>
+    </div>
+  </div>
+  <button type="submit" class="btn btn-primary mt-3">{{ 'Сохранить' if edit else 'Создать' }}</button>
+  <a href="{{ url_for('admin_bp.admin_tenant_queue', tid=tenant.id) }}" class="btn btn-secondary ms-2">Отменить</a>
+</form>
+{% else %}
+<p><a href="{{ url_for('admin_bp.admin_tenant_queue_new', tid=tenant.id) }}" class="btn btn-success">Добавить очередь</a></p>
+{% endif %}
+
+<table class="table table-sm mt-2">
+  <thead><tr><th>Имя</th><th>Стратегия</th><th>maxlen</th><th></th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td>{{ r[0] }}</td><td>{{ r[1] or '—' }}</td><td>{{ r[2] or '—' }}</td>
+      <td class="text-end">
+        <a href="{{ url_for('admin_bp.admin_tenant_queue_edit', tid=tenant.id, qname=r[0]) }}" class="btn btn-sm btn-outline-primary">Изменить</a>
+        <form method="post" style="display:inline" action="{{ url_for('admin_bp.admin_tenant_queue_delete', tid=tenant.id, qname=r[0]) }}" onsubmit="return confirm('Удалить очередь {{ r[0] }}?');">
+          <button class="btn btn-sm btn-outline-danger">Удалить</button>
+        </form>
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="4" class="text-muted">Очередей пока нет.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% endblock %}

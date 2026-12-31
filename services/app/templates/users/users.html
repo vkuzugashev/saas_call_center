@@ -5,18 +5,19 @@
 
 {% block content %}
 <h1>Список пользователей</h1>
+{% if tid_scope and platform_admin %}<p class="mb-2"><a href="{{ url_for('admin_bp.admin_tenant_users', tid=tid_scope) }}" class="btn btn-outline-secondary btn-sm">← к панели компании (пользователи)</a></p>{% endif %}
 <div class="d-flex justify-content-between align-items-center mb-3">
     <div class="d-flex">
         <div class="col">
-            <a href="{{ url_for('users_bp.create_user') }}" class="btn btn-success mr-2">Добавить нового пользователя</a>
+            <a href="{{ panel_for('users_bp.create_user') }}" class="btn btn-success mr-2">Добавить нового пользователя</a>
         </div>
         <div>&nbsp</div>
         <div class="col-*">
-            <a href="{{ url_for('users_bp.users_upload_csv') }}" class="btn btn-info">Загрузить CSV-файл</a>
+            <a href="{{ panel_for('users_bp.users_upload_csv') }}" class="btn btn-info">Загрузить CSV-файл</a>
         </div>        
         <div>&nbsp</div>
         <div class="col-*">
-            <a href="{{ url_for('users_bp.users_export_csv') }}" class="btn btn-info">Выгрузить CSV-файл</a>
+            <a href="{{ panel_for('users_bp.users_export_csv') }}" class="btn btn-info">Выгрузить CSV-файл</a>
         </div>        
     </div>
 </div>
@@ -37,8 +38,8 @@
             <td>{{ user.fio }}</td>
             <td>{{ user.phone }}</td>
             <td>
-                <a href="{{ url_for('users_bp.edit_user', id=user.id) }}" class="btn btn-primary btn-sm">Редактировать</a>
-                <a href="{{ url_for('users_bp.delete_user', id=user.id) }}" class="btn btn-danger">Удалить</a>
+                <a href="{{ panel_for('users_bp.edit_user', id=user.id) }}" class="btn btn-primary btn-sm">Редактировать</a>
+                <a href="{{ panel_for('users_bp.delete_user', id=user.id) }}" class="btn btn-danger">Удалить</a>
             </td>
         </tr>
         {% endfor %}

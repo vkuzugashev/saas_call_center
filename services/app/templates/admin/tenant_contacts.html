@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}{{ tenant.name }} — контакты{% endblock %}
+{% block content %}
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — контакты (тип — тег строки)</h2>
+<table class="table table-sm"><thead><tr><th>телефон</th><th>имя</th><th>contact_type</th><th>source</th></tr></thead>
+<tbody>
+{% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td></tr>
+{% endfor %}</tbody></table>
+<p><a href="{{ url_for('admin_bp.admin_tenant_contacts', tid=tenant.id) }}" class="btn btn-info">Управление контактами</a> <a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% endblock %}

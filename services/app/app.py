@@ -1,4 +1,5 @@
 import os
+import sys
 from dotenv import load_dotenv
 import logging
 import base64
@@ -15,19 +16,19 @@ from flask import (
 from flask_login import (
     LoginManager, current_user, login_user, logout_user, login_required
 )
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from pages.settings import settings_bp
 from pages.call_categories import categories_bp
-from pages.users import users_bp
-from pages.extens import extens_bp
+from pages.users import users_bp, create_user, edit_user, delete_user, users_export_csv, users_upload_csv
+from pages.extens import extens_bp, create_exten, edit_exten, delete_exten, extens_export_csv, extens_upload_csv
 from pages.call_log import call_log_bp
-from pages.contacts import contacts_bp
+from pages.contacts import contacts_bp, create_contact, edit_contact, delete_contact, upload_contacts, download_contacts
 from pages.report import report_bp
 from pages.health import health_bp
-from pages.auth import PLATFORM_ADMIN_EMAILS
+from pages.auth import PLATFORM_ADMIN_EMAILS, can_admin_tenant, is_platform_admin as auth_is_platform_admin
 from pages.inbound import inbound_bp
-from pages.trunks import trunks_bp
+from pages.trunks import trunks_bp, add_trunk, delete_trunk, edit_trunk
 from pages.webphone import webphone_bp
 from pages.admin import admin_bp
 from pages.api import api_bp
@@ -42,7 +43,8 @@ from models.model import User, get_db, init_db, SessionLocal
 load_dotenv()
 
 # Настройки сервера
-APP_FLASK_DEBUG = bool(os.getenv('APP_FLASK_DEBUG', True))
+# bool('false') == True — любая непустая строка включает debug (и reloader ~14% CPU).
+APP_FLASK_DEBUG = os.getenv('APP_FLASK_DEBUG', 'true').lower() in ('true', '1', 't', 'y', 'yes')
 
 # Уровень логирования
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
@@ -50,13 +52,21 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger("app_client")
 
+# Консоль Windows (cp1251) не кодирует эмодзи/кириллицу из init_db/флэшей:
+# 'charmap' codec can't encode character '\u2705'. utf-8 + errors='replace'
+# для stdout/stderr — в docker (локаль utf-8) no-op, на хосте чинит вывод.
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+if hasattr(sys.stderr, 'reconfigure'):
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+
 # Читаем переменные из .env
 LISTEN_HOST = os.getenv('APP_LISTEN_HOST')
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = os.getenv('APP_SECRET_KEY')
 
-from pages.auth import is_platform_admin
+from pages.auth import is_platform_admin as auth_is_platform_admin
 
 
 @app.before_request
@@ -65,14 +75,90 @@ def _set_platform_admin_g():
     # сверяем username с PLATFORM_ADMIN_EMAILS на каждый запрос, без записи
     # в session['platform_admin'] (Flask 3.x session-прокси не поддерживает
     # item assignment на этом стенде → 500 на логине).
-    g.platform_admin = bool(is_platform_admin())
+    g.platform_admin = bool(auth_is_platform_admin())
 
 
 @app.context_processor
 def _platform_admin_ctx():
     # Тот же флаг как обычная переменная шаблона (g.get() в Jinja на этом
     # стенде не пробрасывается — контекст-процессор надёжнее для base.html).
-    return dict(platform_admin=bool(is_platform_admin()))
+    return dict(platform_admin=bool(auth_is_platform_admin()),
+                tenant_scope=_tenant_scope(),
+                tid_scope=_tid_scope(),
+                panel_for=_panel_for)
+
+
+def _tid_scope():
+    """Сырое значение scope компании для скрытых полей/ссылок шаблонов:
+    ?tid= / path <tid> панели / tenant_id привязанного админа."""
+    return (request.args.get('tid') or (request.view_args or {}).get('tid')
+            or getattr(current_user, 'tenant_id', None) or None)
+
+
+# Консольный endpoint -> endpoint зеркального маршрута панели
+# /admin/tenant/<tid>/... (адреса панели держат тенант в ПУТИ, не в ?tid=).
+PANEL_ENDPOINTS = {
+    'extens_bp.create_exten': 'admin_tenant_exten_new',
+    'extens_bp.edit_exten': 'admin_tenant_exten_edit',
+    'extens_bp.delete_exten': 'admin_tenant_exten_delete',
+    'extens_bp.show_extens': 'admin_bp.admin_tenant_exten',
+    'extens_bp.extens_export_csv': 'admin_tenant_exten_export_csv',
+    'extens_bp.extens_upload_csv': 'admin_tenant_exten_upload_csv',
+    'users_bp.create_user': 'admin_tenant_users_new',
+    'users_bp.edit_user': 'admin_tenant_users_edit',
+    'users_bp.delete_user': 'admin_tenant_users_delete',
+    'users_bp.show_users': 'admin_bp.admin_tenant_users',
+    'users_bp.users_upload_csv': 'admin_tenant_users_upload_csv',
+    'users_bp.users_export_csv': 'admin_tenant_users_export_csv',
+    'contacts_bp.contacts': 'admin_bp.admin_tenant_contacts',
+    'contacts_bp.edit_contact': 'admin_tenant_contacts_edit',
+    'contacts_bp.delete_contact': 'admin_tenant_contacts_delete',
+    'contacts_bp.upload_contacts': 'admin_tenant_contacts_upload',
+    'contacts_bp.download_contacts': 'admin_tenant_contacts_download',
+    'contacts_bp.create_contact': 'admin_tenant_contacts_new',
+    'trunks_bp.trunks': 'admin_bp.admin_tenant_trunks',
+    'trunks_bp.add_trunk': 'admin_tenant_trunks_add',
+    'trunks_bp.delete_trunk': 'admin_tenant_trunks_delete',
+    'trunks_bp.edit_trunk': 'admin_tenant_trunks_edit',
+}
+
+
+def _panel_for(endpoint, **kw):
+    """URL консольного действия: если запрос идёт по пути панели
+    (/admin/tenant/<tid>/... — view_args.tid), возвращает зеркальный
+    путь панели с tid в ПУТИ; иначе обычный консольный URL (+ ?tid=
+    если scope пришёл query-параметром). Адреса не меняют текущий тенант."""
+    tid = (request.view_args or {}).get('tid') or request.args.get('tid')
+    panel = PANEL_ENDPOINTS.get(endpoint)
+    if tid and panel:
+        return url_for(panel, tid=tid, **kw)
+    url = url_for(endpoint, **kw)
+    if tid and 'tid=' not in url:
+        url += ('&' if '?' in url else '?') + 'tid=' + tid
+    return url
+
+
+def _tenant_scope():
+    """Текущий scope компании для баннера «Компания: …» вверху страницы.
+
+    Источник: явный ?tid= из запроса (админ площадки открыл консоль/панель
+    компании) ИЛИ tenant_id привязанного админа компании. None — нет scope
+    (платформенный админ без выбранной компании) → баннер не показываем.
+    Имя тенанта — один запрос в БД на запрос (кэш на g)."""
+    tid = request.args.get('tid') or (request.view_args or {}).get('tid') or getattr(current_user, 'tenant_id', None) or None
+    if not tid:
+        return None
+    cache_attr = '_tenant_scope_name_' + str(tid)
+    name = getattr(g, cache_attr, None)
+    if name is None:
+        try:
+            with get_db() as s:
+                row = s.execute(text('SELECT name FROM tenants WHERE id = :t'), {'t': tid}).fetchone()
+            name = row[0] if row else tid
+        except Exception:
+            name = tid
+        setattr(g, cache_attr, name)
+    return {'id': tid, 'name': name, 'platform_admin': bool(auth_is_platform_admin())}
 # Настройки пользователя администратора
 app.config['MANAGER_USER'] = os.getenv('APP_MANAGER_USER')
 
@@ -108,6 +194,13 @@ def get_modules_settings():
     print(modules)
     return modules
 
+
+# Модули фич (MOD_STATISTIC/RECORD/TRANSCRIPT/NEW_CALL) — конфиг приложения, нужен
+# и при импорте (WSGI/gunicorn/launcher), не только под __main__. Раньше строка
+# жила в `if __name__ == '__main__'` — при импорте app.config['modules']
+# отсутствовал и любой шаблон с modules=current_app.config['modules'] падал KeyError.
+app.config['modules'] = get_modules_settings()
+
 def current_tenant_id():
     """Чей tenant у текущего пользователя. None = платформенный администратор.
 
@@ -118,10 +211,6 @@ def current_tenant_id():
     if not current_user.is_authenticated:
         return None
     return getattr(current_user, 'tenant_id', None) or None
-
-
-def is_platform_admin():
-    return current_tenant_id() is None
 
 
 def sign_ws_token(tenant_id):
@@ -224,6 +313,66 @@ app.register_blueprint(api_bp)
 app.register_blueprint(callout_bp)
 
 
+# Зеркальные маршруты панели /admin/tenant/<tid>/... — те же консольные
+# view-функции, но tid идёт в ПУТИ (не ?tid=): «адреса не меняют тенант».
+# Scope view-функция берёт из request.view_args.tid (current_tid_arg).
+def _tid_shim(view_func):
+    """Зеркальный маршрут панели всегда несёт <tid> в view_args, а консольные
+    view-функции его не принимают (у них свой набор параметров: id/exten/...).
+    Shim принимает tid и прочие path-параметры, а view-функции отдаёт только
+    её собственные (scope она берёт из request.view_args.tid сама)."""
+    def _view(tid=None, **kw):
+        if tid and not can_admin_tenant(tid):
+            flash('Нет доступа к компании %s' % tid, 'danger')
+            return redirect(url_for('index'))
+        return view_func(**kw)
+    _view.__name__ = 'panel_' + getattr(view_func, '__name__', 'view')
+    return _view
+
+
+def _panel_rules():
+    _r = app.add_url_rule
+    _r('/tenant/<tid>/exten/new', view_func=_tid_shim(create_exten),
+       methods=['GET', 'POST'], endpoint='admin_tenant_exten_new')
+    _r('/tenant/<tid>/exten/edit/<exten>', view_func=_tid_shim(edit_exten),
+       methods=['GET', 'POST'], endpoint='admin_tenant_exten_edit')
+    _r('/tenant/<tid>/exten/delete/<exten>', view_func=_tid_shim(delete_exten),
+       methods=['GET', 'POST'], endpoint='admin_tenant_exten_delete')
+    _r('/tenant/<tid>/exten/upload_csv', view_func=_tid_shim(extens_upload_csv),
+       methods=['GET', 'POST'], endpoint='admin_tenant_exten_upload_csv')
+    _r('/tenant/<tid>/exten/export_csv', view_func=_tid_shim(extens_export_csv),
+       methods=['GET'], endpoint='admin_tenant_exten_export_csv')
+    _r('/tenant/<tid>/users/new', view_func=_tid_shim(create_user),
+       methods=['GET', 'POST'], endpoint='admin_tenant_users_new')
+    _r('/tenant/<tid>/users/edit/<int:id>', view_func=_tid_shim(edit_user),
+       methods=['GET', 'POST'], endpoint='admin_tenant_users_edit')
+    _r('/tenant/<tid>/users/delete/<int:id>', view_func=_tid_shim(delete_user),
+       methods=['GET', 'POST'], endpoint='admin_tenant_users_delete')
+    _r('/tenant/<tid>/users/upload_csv', view_func=_tid_shim(users_upload_csv),
+       methods=['GET', 'POST'], endpoint='admin_tenant_users_upload_csv')
+    _r('/tenant/<tid>/users/export_csv', view_func=_tid_shim(users_export_csv),
+       methods=['GET'], endpoint='admin_tenant_users_export_csv')
+    _r('/tenant/<tid>/contacts/<int:id>/edit', view_func=_tid_shim(edit_contact),
+       methods=['GET', 'POST'], endpoint='admin_tenant_contacts_edit')
+    _r('/tenant/<tid>/contacts/<int:id>/delete', view_func=_tid_shim(delete_contact),
+       methods=['GET', 'POST'], endpoint='admin_tenant_contacts_delete')
+    _r('/tenant/<tid>/contacts/upload', view_func=_tid_shim(upload_contacts),
+       methods=['GET', 'POST'], endpoint='admin_tenant_contacts_upload')
+    _r('/tenant/<tid>/contacts/new', view_func=_tid_shim(create_contact),
+       methods=['GET', 'POST'], endpoint='admin_tenant_contacts_new')
+    _r('/tenant/<tid>/contacts/download', view_func=_tid_shim(download_contacts),
+       methods=['GET'], endpoint='admin_tenant_contacts_download')
+    _r('/tenant/<tid>/trunks/add', view_func=_tid_shim(add_trunk),
+       methods=['POST'], endpoint='admin_tenant_trunks_add')
+    _r('/tenant/<tid>/trunks/delete/<endpoint_id>', view_func=_tid_shim(delete_trunk),
+       methods=['POST'], endpoint='admin_tenant_trunks_delete')
+    _r('/tenant/<tid>/trunks/edit/<endpoint_id>', view_func=_tid_shim(edit_trunk),
+       methods=['GET', 'POST'], endpoint='admin_tenant_trunks_edit')
+
+
+_panel_rules()
+
+
 def _heartbeat_loop():
     """app_client тоже пишет своё состояние (ТЗ п.4).
 
@@ -257,6 +406,5 @@ def _heartbeat_loop():
 
 if __name__ == '__main__':
     init_db()
-    app.config['modules'] = get_modules_settings()
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
     app.run(host=LISTEN_HOST, port=5000, debug=APP_FLASK_DEBUG)

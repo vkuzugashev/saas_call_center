@@ -10,7 +10,7 @@ import requests
 from sqlalchemy import func, select
 from models.model import get_db, User
 from pages.auth import tenant_filter
-from pages.auth import admin_required, tenant_filter
+from pages.auth import admin_required, effective_tenant_id, tenant_filter, redirect_tid
 
 users_bp = Blueprint('users_bp', __name__, template_folder='../templates/users')
 
@@ -21,7 +21,7 @@ def get_session():
 
 
 def tenant_id():
-    return getattr(current_user, 'tenant_id', None)
+    return effective_tenant_id()
 
 
 def scoped(query):
@@ -71,7 +71,7 @@ def create_user():
 
             if not password:
                 flash('Пароль не может быть пустым.', 'danger')
-                return redirect(url_for('users_bp.show_users'))
+                return redirect_tid('users_bp.show_users', panel='admin_tenant_users')
             
             # Создаем нового пользователя
             user = User(username=username, fio=fio, phone=phone,
@@ -83,7 +83,7 @@ def create_user():
                 session.add(user)
                 session.commit()
                 flash(f'Пользователь [{user.username}] успешно создан!', 'success')
-                return redirect(url_for('users_bp.show_users'))
+                return redirect_tid('users_bp.show_users', panel='admin_tenant_users')
             except Exception as e:
                 session.rollback()
                 flash(f'Ошибка при создании пользователя [{user.username}]: {e}', 'danger')
@@ -111,7 +111,7 @@ def edit_user(id):
         user = scoped(session.query(User)).filter(User.id == id).first()        
         if not user:
             flash('Пользователь не найден.', 'danger')
-            return redirect(url_for('users_bp.show_users'))
+            return redirect_tid('users_bp.show_users', panel='admin_tenant_users')
         
         if request.method == 'POST':
             # Получаем данные из формы
@@ -127,7 +127,7 @@ def edit_user(id):
             session.commit()
             
             flash(f'Пользователь [{user.username}] успешно обновлен!', 'success')
-            return redirect(url_for('users_bp.show_users'))
+            return redirect_tid('users_bp.show_users', panel='admin_tenant_users')
         
         return render_template('user_edit.html', 
                                 user = user, 
@@ -152,18 +152,18 @@ def delete_user(id):
         user = scoped(session.query(User)).filter(User.id == id).first()        
         if not user:
             flash('Пользователь не найден.', 'danger')
-            return redirect(url_for('users_bp.show_users'))
+            return redirect_tid('users_bp.show_users', panel='admin_tenant_users')
         
         if request.method == 'POST':
             if current_user.id == user.id:
                 flash('Вы не можете удалить самого себя.', 'danger')
-                return redirect(url_for('users_bp.show_users'))
+                return redirect_tid('users_bp.show_users', panel='admin_tenant_users')
         
             try:
                 session.delete(user)
                 session.commit()
                 flash(f'Пользователь [{user.username}] успешно удален.', 'success')
-                return redirect(url_for('users_bp.show_users'))  # Переходим на список пользователей
+                return redirect_tid('users_bp.show_users', panel='admin_tenant_users')  # Переходим на список пользователей
             except Exception as e:
                 session.rollback()
                 flash(f'Произошла ошибка при удалении пользователя: [{user.username}], {e}', 'danger')
@@ -322,7 +322,7 @@ def users_upload_csv():
                 session.commit()
 
             flash('Данные успешно загружены!', 'success')
-            return redirect(url_for('users_bp.show_users'))
+            return redirect_tid('users_bp.show_users', panel='admin_tenant_users')
 
         except Exception as e:
             flash(f'Ошибка при обработке файла: {e}', 'danger')

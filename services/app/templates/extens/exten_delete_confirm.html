@@ -8,7 +8,8 @@
 <p>Вы действительно хотите удалить абонента "{{ exten.exten }}, {{ exten.fio }}"?</p>
 
 <form method="POST">
+    {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
     <button type="submit" class="btn btn-danger">Да, удалить</button>
-    <a href="{{ url_for('extens_bp.show_extens') }}" class="btn btn-secondary">Нет, вернуться</a>
+    <a href="{{ panel_for('extens_bp.show_extens') }}" class="btn btn-secondary">Нет, вернуться</a>
 </form>
 {% endblock %}

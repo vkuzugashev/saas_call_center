@@ -1,98 +1,16 @@
 {% extends "base.html" %}
-{% block title %}Площадка — администратор{% endblock %}
+{% block title %}Площадка — все компании{% endblock %}
 {% block content %}
-{% if tenant %}
-<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small>
-    <span class="badge bg-{{ 'success' if tenant.status == 'active' else 'warning' }}">{{ tenant.status }}</span>
-    <span class="badge bg-info">{{ tenant.plan }}</span></h2>
-<p>Создана: {{ tenant.created_at }} · лимиты: номеров {{ tenant.max_extensions }},
-транков {{ tenant.max_trunks }}, звонков/мес {{ tenant.monthly_call_limit }}</p>
-
-<h4>Пользователи</h4>
-<table class="table table-sm"><thead><tr><th>id</th><th>email</th><th>ФИО</th><th>телефон</th><th>админ</th></tr></thead>
-<tbody>
-{% for u in users %}<tr><td>{{ u.id }}</td><td>{{ u.username }}</td><td>{{ u.fio }}</td><td>{{ u.phone }}</td><td>{{ u.is_admin }}</td></tr>
-{% endfor %}</tbody></table>
-<form method="post" action="{{ url_for('admin_bp.admin_password', tid=tenant.id, uid=users[0].id if users else 0) }}" onsubmit="return confirm('Сбросить пароль первого админа компании?')">
-    <input name="password" placeholder="новый пароль (8+)" required minlength="8">
-    <button class="btn btn-warning btn-sm">Сбросить пароль админа</button>
-</form>
-
-<h4>Номера (tenant_extensions)</h4>
-<table class="table table-sm"><thead><tr><th>номер</th><th>endpoint</th><th>callerid</th><th>fio</th><th>webrtc</th></tr></thead>
-<tbody>
-{% for e in exten %}<tr><td>{{ e.exten }}</td><td>{{ e.endpoint_id }}</td><td>{{ e.callerid }}</td><td>{{ e.fio }}</td><td>{{ e.webrtc_enabled }}</td></tr>
-{% endfor %}</tbody></table>
-
-<h4>Контакты (тип — тег строки)</h4>
-<table class="table table-sm"><thead><tr><th>телефон</th><th>имя</th><th>contact_type</th><th>source</th></tr></thead>
-<tbody>
-{% for c in contacts %}<tr><td>{{ c.phone }}</td><td>{{ c.name }}</td><td>{{ c.contact_type }}</td><td>{{ c.source }}</td></tr>
-{% endfor %}</tbody></table>
-
-<h4>DID / транки (пароль не показываем)</h4>
-<p>DID: {% for d in dids %}{{ d.did }}{% if not loop.last %}, {% endif %}{% endfor %}</p>
-<table class="table table-sm"><thead><tr><th>провайдер</th><th>login</th><th>номер</th></tr></thead>
-<tbody>
-{% for t in trunks %}<tr><td>{{ t.provider }}</td><td>{{ t.login }}</td><td>{{ t.did }}</td></tr>
-{% endfor %}</tbody></table>
-
-<h4>Очередь / члены</h4>
-<p>{% for q in queue %}{{ q.name }} ({{ q.strategy }}, max {{ q.maxlen }}){% if not loop.last %}, {% endif %}{% endfor %}</p>
-<p>Члены: {% for m in members %}{{ m.interface }} ({{ m.membername }}){% if not loop.last %}, {% endif %}{% endfor %}</p>
-
-<h4>Регистрации устройств (ps_contacts)</h4>
-<table class="table table-sm"><thead><tr><th>id</th><th>reg_state</th><th>updated_at</th></tr></thead>
-<tbody>
-{% for r in regs %}<tr><td>{{ r.id }}</td><td>{{ r.reg_state }}</td><td>{{ r.updated_at }}</td></tr>
-{% endfor %}</tbody></table>
-
-<h4>Realtime-строки extensions (контекст {{ tenant.id }}-inbound)</h4>
-<table class="table table-sm"><thead><tr><th>context</th><th>exten</th><th>prio</th><th>app</th><th>appdata</th></tr></thead>
-<tbody>
-{% for rr in realtime %}<tr><td>{{ rr.context }}</td><td>{{ rr.exten }}</td><td>{{ rr.priority }}</td><td>{{ rr.app }}</td><td>{{ rr.appdata }}</td></tr>
-{% endfor %}</tbody></table>
-
-<h4>Журнал последних 50 звонков</h4>
-<table class="table table-sm"><thead><tr><th>id</th><th>caller</th><th>callee</th><th>status</th><th>call_start</th></tr></thead>
-<tbody>
-{% for c in calls %}<tr><td>{{ c.id }}</td><td>{{ c.caller }}</td><td>{{ c.callee }}</td><td>{{ c.call_status }}</td><td>{{ c.call_start }}</td></tr>
-{% endfor %}</tbody></table>
-
-<h4>Webhook (URL/токен — маска)</h4>
-{% if webhook %}<p>url: {{ webhook.url[:20] }}… · start={{ webhook.ev_start }} end={{ webhook.ev_end }}
-missed={{ webhook.ev_missed }} lead={{ webhook.ev_lead }}</p>{% else %}<p>не настроен</p>{% endif %}
-<form method="post" action="{{ url_for('admin_bp.admin_status', tid=tenant.id) }}">
-    <select name="status" class="form-select form-select-sm d-inline w-auto">
-        <option value="active">active</option><option value="suspended">suspended</option></select>
-    <button class="btn btn-warning btn-sm" onclick="return confirm('Статус компании?')">применить</button>
-</form>
-<form method="post" action="{{ url_for('admin_bp.admin_plan', tid=tenant.id) }}">
-    <select name="plan" class="form-select form-select-sm d-inline w-auto">
-        <option value="free">free</option><option value="pro">pro</option><option value="premium">premium</option></select>
-    <button class="btn btn-info btn-sm" onclick="return confirm('План компании?')">применить</button>
-</form>
-<form method="post" action="{{ url_for('admin_bp.admin_limits', tid=tenant.id) }}">
-    max_ext <input name="max_extensions" class="form-control form-control-sm d-inline w-auto" value="{{ tenant.max_extensions }}">
-    max_trunk <input name="max_trunks" class="form-control form-control-sm d-inline w-auto" value="{{ tenant.max_trunks }}">
-    calls/мес <input name="monthly_call_limit" class="form-control form-control-sm d-inline w-auto" value="{{ tenant.monthly_call_limit }}">
-    <button class="btn btn-secondary btn-sm" onclick="return confirm('Лимиты компании?')">применить</button>
-</form>
-<form method="post" action="{{ url_for('admin_bp.admin_impersonate', tid=tenant.id) }}">
-    <button class="btn btn-success btn-sm" onclick="return confirm('Войти как админ компании {{ tenant.id }}?')">Войти как админ компании</button>
-</form>
-<p><a href="/admin">← список компаний</a> · <a href="/admin/audit">аудит-лог</a></p>
-
-{% elif audit_rows %}
-<h2>Аудит-лог панели</h2>
-<table class="table table-sm"><thead><tr><th>id</th><th>admin_email</th><th>action</th><th>tenant_id</th><th>detail</th><th>created_at</th></tr></thead>
-<tbody>
-{% for a in audit_rows %}<tr><td>{{ a.id }}</td><td>{{ a.admin_email }}</td><td>{{ a.action }}</td><td>{{ a.tenant_id }}</td><td>{{ a.detail }}</td><td>{{ a.created_at }}</td></tr>
-{% endfor %}</tbody></table>
-<p><a href="/admin">← список компаний</a></p>
-
-{% else %}
+{% if platform_admin %}
 <h2>Площадка — все компании</h2>
+<form method="post" action="{{ url_for('admin_bp.admin_tenant_create') }}" class="row g-2 mb-3">
+    <div class="col-auto"><input name="name" class="form-control" placeholder="имя компании" required></div>
+    <div class="col-auto"><select name="plan" class="form-select"><option value="free">free</option><option value="pro">pro</option><option value="premium">premium</option></select></div>
+    <div class="col-auto"><input name="max_extensions" class="form-control" type="number" value="5" min="1"></div>
+    <div class="col-auto"><input name="max_trunks" class="form-control" type="number" value="1" min="0"></div>
+    <div class="col-auto"><input name="monthly_call_limit" class="form-control" type="number" value="100" min="0"></div>
+    <div class="col-auto"><button class="btn btn-success" onclick="return confirm('Создать компанию?')">Создать компанию</button></div>
+</form>
 <form class="row g-2 mb-3" method="get"><div class="col-auto">
     <input name="q" class="form-control" placeholder="поиск по id/имени" value="{{ q or '' }}"></div>
 <div class="col-auto"><button class="btn btn-primary">искать</button></div></form>
@@ -101,12 +19,15 @@ missed={{ webhook.ev_missed }} lead={{ webhook.ev_lead }}</p>{% else %}<p>не �
 <th>контакты</th><th>DID</th><th>транки</th><th>очереди</th><th>звонки/мес</th><th>последний</th>
 <th>рег</th></tr></thead>
 <tbody>
-{% for r in rows %}<tr><td><a href="/admin/tenant/{{ r.id }}">{{ r.id }}</a></td><td>{{ r.name }}</td>
+{% for r in rows %}<tr><td><a href="{{ url_for('admin_bp.admin_tenant', tid=r.id) }}">{{ r.id }}</a></td><td>{{ r.name }}</td>
 <td>{{ r.plan }}</td><td>{{ r.status }}</td><td>{{ r.created_at }}</td>
 <td>{{ r.users_n }}</td><td>{{ r.exten_n }}</td><td>{{ r.contacts_n }}</td>
 <td>{{ r.did_n }}</td><td>{{ r.trunks_n }}</td><td>{{ r.queues_n }}</td>
 <td>{{ r.calls_month }}</td><td>{{ r.last_call }}</td>
 <td>{{ r.reg_ok }}/{{ r.reg_total }}</td></tr>
 {% endfor %}</tbody></table>
+<p>Всего: {{ total }} · фильтр: «{{ q or '' }}» · лимит 50</p>
+{% else %}
+<div class="alert alert-warning">Раздел «Площадка» доступен только администратору площадки.</div>
 {% endif %}
 {% endblock %}

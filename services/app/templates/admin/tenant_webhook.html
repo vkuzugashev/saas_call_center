@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}{{ tenant.name }} — webhook{% endblock %}
+{% block content %}
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — webhook</h2>
+{% if rows %}<p>url: {{ rows[0] }}… · start={{ rows[1] }} end={{ rows[2] }} missed={{ rows[3] }} lead={{ rows[4] }}</p>
+{% else %}<p>не настроен</p>{% endif %}
+<form method="post" action="{{ url_for('admin_bp.admin_tenant_webhook', tid=tenant.id) }}">
+    url <input name="url" class="form-control form-control-sm d-inline w-auto" value="{{ rows[0] if rows else '' }}" placeholder="https://...">
+    <span class="d-inline-block">start <input name="ev_start" type="number" class="form-control form-control-sm d-inline w-auto" value="{{ rows[1] if rows else 1 }}" min="0" max="1"></span>
+    end <input name="ev_end" type="number" class="form-control form-control-sm d-inline w-auto" value="{{ rows[2] if rows else 1 }}" min="0" max="1">
+    missed <input name="ev_missed" type="number" class="form-control form-control-sm d-inline w-auto" value="{{ rows[3] if rows else 1 }}" min="0" max="1">
+    lead <input name="ev_lead" type="number" class="form-control form-control-sm d-inline w-auto" value="{{ rows[4] if rows else 1 }}" min="0" max="1">
+    <button class="btn btn-outline-primary btn-sm" onclick="return confirm('Обновить webhook компании {{ tenant.id }}?')">Webhook</button>
+</form>
+<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% endblock %}

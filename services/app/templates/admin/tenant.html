@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}{{ tenant.name }}{% endblock %}
+{% block content %}
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small>
+    <span class="badge bg-{{ 'success' if tenant.status == 'active' else 'warning' }}">{{ tenant.status }}</span>
+    <span class="badge bg-info">{{ tenant.plan }}</span></h2>
+<p>Создана: {{ tenant.created_at }} · лимиты: номеров {{ tenant.max_extensions }}, транков {{ tenant.max_trunks }}, звонков/мес {{ tenant.monthly_call_limit }}</p>
+
+<nav class="nav nav-tabs mb-3">
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">Сводка</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_users', tid=tenant.id) }}">Пользователи</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_exten', tid=tenant.id) }}">Номера</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_contacts', tid=tenant.id) }}">Контакты</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_dids', tid=tenant.id) }}">DID</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_trunks', tid=tenant.id) }}">Транки</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_queue', tid=tenant.id) }}">Очередь</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_regs', tid=tenant.id) }}">Регистрации</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_realtime', tid=tenant.id) }}">Realtime</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_calls', tid=tenant.id) }}">Журнал</a>
+  <a class="nav-link" href="{{ url_for('admin_bp.admin_tenant_webhook', tid=tenant.id) }}">Webhook</a>
+</nav>
+
+<h4>Действия</h4>
+<form method="post" action="{{ url_for('admin_bp.admin_status', tid=tenant.id) }}" class="d-inline"><select name="status" class="form-select form-select-sm d-inline w-auto"><option value="active">active</option><option value="suspended">suspended</option></select><button class="btn btn-warning btn-sm" onclick="return confirm('Статус компании?')">применить</button></form>
+<form method="post" action="{{ url_for('admin_bp.admin_plan', tid=tenant.id) }}" class="d-inline"><select name="plan" class="form-select form-select-sm d-inline w-auto"><option value="free">free</option><option value="pro">pro</option><option value="premium">premium</option></select><button class="btn btn-info btn-sm" onclick="return confirm('План компании?')">применить</button></form>
+<form method="post" action="{{ url_for('admin_bp.admin_limits', tid=tenant.id) }}" class="d-inline">max_ext <input name="max_extensions" class="form-control form-control-sm d-inline w-auto" value="{{ tenant.max_extensions }}"> max_trunk <input name="max_trunks" class="form-control form-control-sm d-inline w-auto" value="{{ tenant.max_trunks }}"> calls/мес <input name="monthly_call_limit" class="form-control form-control-sm d-inline w-auto" value="{{ tenant.monthly_call_limit }}"><button class="btn btn-secondary btn-sm" onclick="return confirm('Лимиты компании?')">применить</button></form>
+<a class="btn btn-outline-primary btn-sm" href="{{ url_for('admin_bp.admin_tenant_exten', tid=tenant.id) }}">Номера (консоль компании)</a>
+<form method="post" action="{{ url_for('admin_bp.admin_tenant_delete', tid=tenant.id) }}" class="d-inline"><button class="btn btn-danger btn-sm" onclick="return confirm('Удалить компанию {{ tenant.id }} со всеми данными?')">Удалить компанию</button></form>
+<p><a href="{{ url_for('admin_bp.admin_index') }}">← список компаний</a> · <a href="{{ url_for('admin_bp.admin_audit') }}">аудит-лог</a></p>
+{% endblock %}

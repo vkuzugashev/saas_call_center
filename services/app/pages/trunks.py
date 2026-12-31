@@ -23,7 +23,7 @@ from sqlalchemy import func
 
 from models.model import (get_db, PJSIPAor, PJSIPAuth, PJSIPEndpoint, Tenant,
                           TenantDidMap, TenantExtension, TrunkProvider)
-from pages.auth import admin_required
+from pages.auth import admin_required, effective_tenant_id, redirect_tid
 from pages.notify import maps_changed
 
 logger = logging.getLogger('trunks')
@@ -33,8 +33,98 @@ trunks_bp = Blueprint('trunks_bp', __name__,
 TRUNK_TRANSPORT = os.getenv('TRUNK_TRANSPORT', 'transport-udp-nat')
 
 
+@trunks_bp.route('/trunks/edit/<endpoint_id>', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def edit_trunk(endpoint_id):
+    tid = tenant_id()
+    with get_db() as session:
+        row = (session.query(TenantExtension)
+               .filter(TenantExtension.tenant_id == tid,
+                       TenantExtension.endpoint_id == endpoint_id,
+                       TenantExtension.is_trunk == 1).first())
+        if not row:
+            # Чужой endpoint_id или уже удалён — 404, а не «изменено».
+            return 404
+
+        providers = (session.query(TrunkProvider)
+                     .filter(TrunkProvider.active == 1)
+                     .order_by(TrunkProvider.name).all())
+        dids = {d.did: d.trunk_endpoint for d in
+                session.query(TenantDidMap).filter(TenantDidMap.tenant_id == tid).all()}
+
+        if request.method == 'POST':
+            provider_id = request.form.get('provider_id', type=int)
+            login = (request.form.get('login') or '').strip()
+            password = request.form.get('password') or ''
+            did = (request.form.get('did') or '').strip().replace(' ', '')
+
+            errors = []
+            if not provider_id:
+                errors.append('Выберите провайдера из списка.')
+            if not re.match(r'^[A-Za-z0-9@._-]{3,64}$', login):
+                errors.append('Логин провайдера — 3-64 символа без пробелов.')
+            if password and (len(password) < 6 or len(password) > 64):
+                errors.append('Пароль — 6-64 символа (или оставьте пустым, чтобы не менять).')
+            if not re.match(r'^\+?\d{7,15}$', did):
+                errors.append('Городской номер — только цифры, 7-15 знаков.')
+
+            provider = session.get(TrunkProvider, provider_id) if provider_id else None
+            if provider is None or not provider.active:
+                errors.append('Такого провайдера в справочнике нет — добавьте его '
+                              'заявкой площадке, а не здесь.')
+
+            if not errors:
+                # DID глобально уникален, но свой же текущий можно оставить.
+                other = (session.query(TenantDidMap)
+                         .filter(TenantDidMap.did == did,
+                                 TenantDidMap.trunk_endpoint != endpoint_id).first())
+                if other:
+                    errors.append('Этот городской номер уже закреплён за кем-то.')
+
+            if errors:
+                for e in errors:
+                    flash(e, 'danger')
+                return redirect_tid('trunks_bp.trunks', panel='admin_tenant_trunks')
+
+            provider_name = provider.name
+            row.provider_id = provider.id
+            row.username = login
+            if password:
+                row.password = password[:16]
+            row.callerid = did
+            row.exten = did[-5:]
+            row.fio = provider_name
+
+            contact = (f'{provider.scheme}:{login}@{provider.host}'
+                       f':{provider.port}')
+            session.query(PJSIPAor).filter(PJSIPAor.id == endpoint_id).update(
+                {'contact': contact})
+            if password:
+                session.query(PJSIPAuth).filter(PJSIPAuth.id == endpoint_id).update(
+                    {'username': login, 'password': password})
+            session.query(PJSIPEndpoint).filter(PJSIPEndpoint.id == endpoint_id).update(
+                {'transport': TRUNK_TRANSPORT, 'context': 'from-pstn',
+                 'aors': endpoint_id, 'auth': endpoint_id, 'disallow': 'all',
+                 'allow': provider.allow, 'direct_media': 'no',
+                 'rewrite_contact': 'yes', 'rtp_symmetric': 'yes',
+                 'language': 'ru', 'tenantid': tid})
+            # DID мог смениться: перепривязываем карту номера к этому endpoint.
+            session.query(TenantDidMap).filter(
+                TenantDidMap.trunk_endpoint == endpoint_id).delete()
+            session.add(TenantDidMap(did=did, tenant_id=tid, trunk_endpoint=endpoint_id))
+            session.commit()
+            maps_changed('trunk_edit')
+
+            flash('Транк обновлён. Reload не требуется.', 'success')
+            return redirect_tid('trunks_bp.trunks', panel='admin_tenant_trunks')
+
+    return render_template('trunks_edit.html', row=row, providers=providers, dids=dids,
+                           modules=current_app.config['modules'])
+
+
 def tenant_id():
-    return getattr(current_user, 'tenant_id', None)
+    return effective_tenant_id()
 
 
 @trunks_bp.route('/trunks')
@@ -110,7 +200,7 @@ def add_trunk():
         if errors:
             for e in errors:
                 flash(e, 'danger')
-            return redirect(url_for('trunks_bp.trunks'))
+            return redirect_tid('trunks_bp.trunks', panel='admin_tenant_trunks')
 
         endpoint_id = f'trunk-{tid}-{did.lstrip("+")}'
         # Имя провайдера вытаскиваем СЕЙЧАС, а не в flash ниже: commit гасит все
@@ -146,7 +236,7 @@ def add_trunk():
 
     flash(f'Транк {provider_name} добавлен, номер {did} закреплён за вами. '
           'Reload не требуется.', 'success')
-    return redirect(url_for('trunks_bp.trunks'))
+    return redirect_tid('trunks_bp.trunks', panel='admin_tenant_trunks')
 
 
 @trunks_bp.route('/trunks/delete/<endpoint_id>', methods=['POST'])
@@ -174,5 +264,5 @@ def delete_trunk(endpoint_id):
         session.commit()
         maps_changed('trunk_del')
     flash('Транк удалён.', 'success')
-    return redirect(url_for('trunks_bp.trunks'))
+    return redirect_tid('trunks_bp.trunks', panel='admin_tenant_trunks')
 

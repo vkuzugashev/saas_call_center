@@ -658,10 +658,10 @@ fi
 head_ "21. панель «Площадка»: whitelist-доступ, не-админ не видит (задача 3 п.21)"
 AC="var/admin_cookie.txt"
 curl -s -c "$AC" -X POST http://localhost:5000/login -d "username=${SIGNUP_EMAIL:-acc-tenant@example.test}" -d "password=${SIGNUP_PASSWORD:-Secret123!}" >/dev/null 2>&1
-AP=$(curl -s -b "$AC" http://localhost:5000/admin); NA=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5000/admin)
+AP=$(curl -s -b "$AC" http://localhost:5000/tenants); NA=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5000/tenants)
 RW=$(echo "$AP" | grep -c '<tr>' || true)
 if [ "$NA" = "302" ] && echo "$AP" | grep -q 'Площадка — все компании' && [ "${RW:-0}" -ge 1 ]; then ok "панель: аноним 302, whitelist видит ${RW} строк компаний"; else bad "панель: аноним=${NA}, whitelist строк=${RW:-0}"; fi
-NV=$(curl -s -b "$AC" http://localhost:5000/ | grep -c 'href="/admin"'); NCN=$(curl -s http://localhost:5000/ | grep -c 'href="/admin"')
+NV=$(curl -s -b "$AC" http://localhost:5000/ | grep -c 'href="/tenants"'); NCN=$(curl -s http://localhost:5000/ | grep -c 'href="/tenants"')
 if [ "${NV:-0}" -ge 1 ] && [ "${NCN:-0}" = "0" ]; then ok "nav «Площадка» у админа есть, у остальных нет"; else bad "nav: админ=${NV:-0} без=${NCN:-0}"; fi
 
 head_ "22. suspend tenant -> выборка воркера 0 (задача 3 п.22)"
@@ -703,20 +703,47 @@ if echo "$LR" | grep -q 'Превышен лимит номеров'; then ok "�
 
 head_ "25. сброс пароля из панели (задача 3 п.25)"
 CU=$(q "SELECT id FROM users WHERE tenant_id='${PT}' AND is_admin=1 ORDER BY id LIMIT 1" 2>/dev/null)
-curl -s -b "$AC" -X POST "http://localhost:5000/admin/tenant/${PT}/users/${CU}/password" -d "password=NewPass456!" >/dev/null 2>&1
+curl -s -b "$AC" -X POST "http://localhost:5000/tenant/${PT}/users/${CU}/password" -d "password=NewPass456!" >/dev/null 2>&1
 UN=$(q "SELECT username FROM users WHERE id=${CU}" 2>/dev/null)
 NOK=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:5000/login -d "username=${UN}&password=NewPass456!")
 OOK=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:5000/login -d "username=${UN}&password=Secret123!")
 if [ "$NOK" = "302" ] && [ "$OOK" = "200" ]; then ok "сброс пароля: новый 302, старый 200"; else bad "сброс пароля: новый=${NOK} старый=${OOK}"; fi
 
-head_ "26. impersonate: вход как админ компании + аудит (задача 3 п.26)"
-curl -s -b "$AC" -X POST "http://localhost:5000/admin/tenant/${PT}/impersonate" >/dev/null 2>&1
-IP=$(curl -s -b "$AC" http://localhost:5000/); IA=$(q "SELECT COUNT(*) FROM admin_audit WHERE action='impersonate' AND tenant_id='${PT}'" 2>/dev/null)
-if echo "$IP" | grep -q 'Привет' && ! echo "$IP" | grep -q 'Площадка' && [ "${IA:-0}" -ge 1 ]; then ok "impersonate: консоль компании, аудит ${IA}"; else bad "impersonate: аудит=${IA:-0}"; fi
-
 head_ "27. аудит-лог: все действия панели записаны (задача 3 п.27)"
 AT=$(q "SELECT COUNT(*) FROM admin_audit WHERE admin_email='${SIGNUP_EMAIL:-acc-tenant@example.test}'" 2>/dev/null)
 if [ "${AT:-0}" -ge 3 ]; then ok "admin_audit: ${AT} строк (>=3)"; else bad "admin_audit: ${AT:-0} строк"; fi
+
+head_ "28. создание tenant из панели (задача 3 п.28)"
+NC=$(q "SELECT COUNT(*) FROM tenants WHERE id='new-tenant-test'" 2>/dev/null)
+[ "${NC:-0}" -gt 0 ] && q "DELETE FROM tenants WHERE id='new-tenant-test'" >/dev/null 2>&1
+curl -s -b "$AC" -X POST "http://localhost:5000/tenants" -d "name=New Tenant Test&plan=free&status=active&max_extensions=5&max_trunks=1&monthly_call_limit=100" >/dev/null 2>&1
+NC=$(q "SELECT COUNT(*) FROM tenants WHERE id='new-tenant-test'" 2>/dev/null)
+NA=$(q "SELECT COUNT(*) FROM admin_audit WHERE action='tenant:create' AND tenant_id='new-tenant-test'" 2>/dev/null)
+ND=$(curl -s -o /dev/null -w '%{http_code}' -b "$AC" "http://localhost:5000/tenant/new-tenant-test")
+if [ "${NC:-0}" -ge 1 ] && [ "${NA:-0}" -ge 1 ] && [ "$ND" = "200" ]; then ok "создание tenant: строка есть, аудит ${NA}, детальная ${ND}"; else bad "создание tenant: строка=${NC:-0} аудит=${NA:-0} детальная=${ND}"; fi
+
+head_ "29. правка webhook из панели (задача 3 п.29)"
+curl -s -b "$AC" -X POST "http://localhost:5000/tenant/${PT}/webhook" -d "url=https://hook.example.test/adm&token=admtok&ev_start=1&ev_end=0&ev_missed=1&ev_lead=0" >/dev/null 2>&1
+WU=$(q "SELECT url,token,ev_start,ev_end,ev_missed,ev_lead FROM tenant_webhook WHERE tenant_id='${PT}'" 2>/dev/null)
+WA=$(q "SELECT COUNT(*) FROM admin_audit WHERE action='tenant:webhook' AND tenant_id='${PT}'" 2>/dev/null)
+if echo "$WU" | grep -q 'hook.example.test/adm' && [ "${WA:-0}" -ge 1 ]; then ok "webhook из панели: обновлён, аудит ${WA}"; else bad "webhook из панели: url=${WU} аудит=${WA:-0}"; fi
+
+head_ "30. правка DID из панели (задача 3 п.30)"
+curl -s -b "$AC" -X POST "http://localhost:5000/tenant/${PT}/did" -d "did=79990001122&trunk_endpoint=trunk-adm" >/dev/null 2>&1
+DU=$(q "SELECT did,trunk_endpoint FROM tenant_did_map WHERE tenant_id='${PT}' AND did='79990001122'" 2>/dev/null)
+DA=$(q "SELECT COUNT(*) FROM admin_audit WHERE action='tenant:did' AND tenant_id='${PT}'" 2>/dev/null)
+if echo "$DU" | grep -q '79990001122' && [ "${DA:-0}" -ge 1 ]; then ok "DID из панели: обновлён, аудит ${DA}"; else bad "DID из панели: did=${DU} аудит=${DA:-0}"; fi
+
+head_ "31. hard-delete tenant из панели (задача 3 п.31)"
+DC=$(q "SELECT COUNT(*) FROM tenants WHERE id='${PT}'" 2>/dev/null)
+[ "${DC:-0}" -eq 0 ] && PT=acme-test
+curl -s -b "$AC" -X POST "http://localhost:5000/tenant/${PT}/delete" >/dev/null 2>&1
+TD=$(q "SELECT COUNT(*) FROM tenants WHERE id='${PT}'" 2>/dev/null)
+TE=$(q "SELECT COUNT(*) FROM tenant_extensions WHERE tenant_id='${PT}'" 2>/dev/null)
+TC=$(q "SELECT COUNT(*) FROM calls WHERE tenant_id='${PT}'" 2>/dev/null)
+DL=$(q "SELECT COUNT(*) FROM admin_audit WHERE action='tenant:delete' AND tenant_id='${PT}'" 2>/dev/null)
+RL=$(docker exec scc-asterisk asterisk -rx 'core show reloads' 2>/dev/null | grep -c 'reload' || true)
+if [ "${TD:-0}" -eq 0 ] && [ "${TE:-0}" -eq 0 ] && [ "${TC:-0}" -eq 0 ] && [ "${DL:-0}" -ge 1 ]; then ok "hard-delete: строка удалена, дочерних нет, аудит ${DL}"; else bad "hard-delete: tenants=${TD:-0} exten=${TE:-0} calls=${TC:-0} аудит=${DL:-0}"; fi
 
 # ---------------------------------------------------------------------------
 head_ "9. compose down && up -d: все сервисы healthy за < 90 сек"

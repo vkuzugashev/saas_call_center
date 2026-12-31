@@ -185,7 +185,7 @@ def _run_batch():
               AND c.record_file IS NOT NULL
               AND c.transcription_id IS NULL
               AND t.plan <> 'free'
-              AND t.status <> 'suspended'
+              AND t.status <> 'suspended' AND t.status <> 'deleted'
               AND (t.plan <> 'premium'
                    OR c.category_id = (SELECT id FROM call_categories
                                        WHERE slug = 'problem' LIMIT 1))

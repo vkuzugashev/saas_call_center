@@ -10,7 +10,7 @@
     <p>Вы уверены, что хотите удалить категорию "{{ category.name }}"?</p>
     
     <!-- Форма для отправки данных на сервер -->
-    <form action="{{ url_for('categories_bp.delete_call_category', id=category.id) }}" method="POST">
+    <form action="{{ panel_for('categories_bp.delete_call_category', id=category.id) }}" method="POST">
      
       <!-- Кнопка для подтверждения удаления -->
       <button type="submit" class="btn btn-danger">Удалить</button>

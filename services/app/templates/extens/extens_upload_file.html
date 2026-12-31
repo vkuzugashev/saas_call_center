@@ -6,7 +6,8 @@
 
 {% block content %}
     <h1 class="display-5 text-center mb-4">Загрузка списка абонентов (CSV-файл)</h1>
-    <form method="POST" action="{{ url_for('extens_bp.extens_upload_csv') }}" enctype="multipart/form-data">
+    <form method="POST" action="{{ panel_for('extens_bp.extens_upload_csv') }}" enctype="multipart/form-data">
+    {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
         <div class="row gx-3 gy-2 align-items-center">
             <div class="col-auto">
                 <label for="csvFile" class="visually-hidden">Выберите CSV-файл:</label>

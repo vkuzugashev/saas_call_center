@@ -266,12 +266,36 @@ CREATE TABLE IF NOT EXISTS extensions (
     KEY idx_extensions_context (context)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- Задача 3 п.27: аудит-лог панели администратора площадки (применяется на свежем томе initdb).
+-- Задача 3 п.27: аудит-лог панели администратора площадки (применяется на свежем томе initdb). Контракт ТЗ: admin_email VARCHAR(120), action VARCHAR(40), created_at DATETIME.
 CREATE TABLE IF NOT EXISTS admin_audit (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    admin_email VARCHAR(255) NOT NULL,
-    action VARCHAR(64) NOT NULL,
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    admin_email VARCHAR(120) NOT NULL,
+    action VARCHAR(40) NOT NULL,
     tenant_id VARCHAR(32),
     detail TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_admin_audit_email (admin_email),
+    KEY idx_admin_audit_created (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Задача 3 п.27: общий журнал аудита (куда триггер дублирует записи панели).
+CREATE TABLE IF NOT EXISTS audit_log (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    admin_id INT,
+    email VARCHAR(120),
+    action VARCHAR(40),
+    detail TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Задача 3 п.27: дублирование записи аудита панели в общий audit_log (матчит контракт ТЗ: admin_email VARCHAR(120), action VARCHAR(40), created_at DATETIME).
+DELIMITER ;;
+CREATE TRIGGER trg_admin_audit_to_audit_log AFTER INSERT ON admin_audit
+FOR EACH ROW
+BEGIN
+    INSERT INTO audit_log (admin_id, email, action, detail, created_at)
+    VALUES (NULL, NEW.admin_email, NEW.action, NEW.detail, NEW.created_at);
+END;;
+DELIMITER ;

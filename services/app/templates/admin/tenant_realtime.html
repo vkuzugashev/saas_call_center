@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}{{ tenant.name }} — realtime{% endblock %}
+{% block content %}
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — realtime-строки extensions (контекст {{ tenant.id }}-inbound)</h2>
+<table class="table table-sm"><thead><tr><th>context</th><th>exten</th><th>prio</th><th>app</th><th>appdata</th></tr></thead>
+<tbody>
+{% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td><td>{{ r[4] }}</td></tr>
+{% endfor %}</tbody></table>
+<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% endblock %}

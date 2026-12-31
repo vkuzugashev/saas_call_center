@@ -7,6 +7,7 @@
 <h1>Загрузка контактов</h1>
 
 <form method="POST" enctype="multipart/form-data">
+   {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
    <div class="mb-3">
        <label for="file" class="form-label">Выберите файл</label>
        <input type="file" name="file" id="file" class="form-control" required>

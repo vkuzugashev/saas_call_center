@@ -8,8 +8,10 @@
 
 <p>Вы уверены, что хотите удалить контакт {{ contact.name }}?</p>
 
-<form action="{{ url_for('contacts_bp.delete_contact', id=contact.id) }}" method="POST">
+<form action="{{ panel_for('contacts_bp.delete_contact', id=contact.id) }}" method="POST">
+   {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
    <button type="submit" class="btn btn-danger">Удалить</button>
+   <a href="{{ panel_for('contacts_bp.contacts') }}" class="btn btn-secondary">Нет, вернуться</a>
 </form>
 {% endblock %}
 

@@ -1,0 +1,43 @@
+<!-- trunks_edit.html — правка транка (зеркало формы «Добавить транк», поля заполнены). -->
+{% extends 'base.html' %}
+
+{% block title %}Транк {{ row.endpoint_id }}{% endblock %}
+
+{% block content %}
+<div class="container py-4">
+  <h1 class="h3 mb-1">Транк <code>{{ row.endpoint_id }}</code></h1>
+  <p class="text-muted">Провайдер из справочника площадки, логин, пароль, городской номер.</p>
+
+  <form method="post" action="{{ panel_for('trunks_bp.edit_trunk', endpoint_id=row.endpoint_id) }}">
+    {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
+    <div class="row g-3">
+      <div class="col-md-6">
+        <label class="form-label" for="provider_id">Провайдер</label>
+        <select class="form-select" id="provider_id" name="provider_id" required>
+          <option value="">— выберите —</option>
+          {% for p in providers %}
+            <option value="{{ p.id }}" {% if row.provider_id == p.id %}selected{% endif %}>{{ p.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-md-6">
+        <label class="form-label" for="did">Городской номер</label>
+        <input class="form-control" id="did" name="did" required
+               value="{{ row.callerid }}">
+      </div>
+      <div class="col-md-6">
+        <label class="form-label" for="login">Логин у провайдера</label>
+        <input class="form-control" id="login" name="login" required value="{{ row.username }}">
+      </div>
+      <div class="col-md-6">
+        <label class="form-label" for="password">Пароль</label>
+        <input class="form-control" type="password" id="password" name="password" required
+               autocomplete="off">
+        <div class="form-text">Оставьте пустым, чтобы не менять.</div>
+      </div>
+    </div>
+    <button type="submit" class="btn btn-primary mt-3">Сохранить</button>
+    <a href="{{ panel_for('trunks_bp.trunks') }}" class="btn btn-secondary ms-2">Отменить</a>
+  </form>
+</div>
+{% endblock %}

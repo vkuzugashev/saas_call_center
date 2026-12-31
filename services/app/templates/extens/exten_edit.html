@@ -8,6 +8,7 @@
 <h2>Редактировать SIP-абонента: {{ ep.exten }}</h2>
 
 <form method="POST">
+    {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
     <div class="mb-3">
         <label for="id" class="form-label">Номер (ID)</label>
         <input type="text" class="form-control" value="{{ ep.exten }}" disabled>
@@ -50,6 +51,6 @@
     </div>
 
     <button type="submit" class="btn btn-primary">Сохранить изменения</button>
-    <a href="{{ url_for('extens_bp.show_extens') }}" class="btn btn-secondary">Отмена</a>
+    <a href="{{ panel_for('extens_bp.show_extens') }}" class="btn btn-secondary">Отмена</a>
 </form>
 {% endblock %}

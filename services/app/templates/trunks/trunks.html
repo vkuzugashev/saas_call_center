@@ -3,6 +3,10 @@
 {% block content %}
 <div class="container py-4">
   <h1 class="h3 mb-1">Транки</h1>
+  {% if tid_scope and platform_admin %}<p class="mb-2"><a href="{{ url_for('admin_bp.admin_tenant_trunks', tid=tid_scope) }}" class="btn btn-outline-secondary btn-sm">← к панели компании (транки)</a></p>{% endif %}
+  {% if tid_scope %}
+    <p class="mb-2"><a href="{{ url_for('admin_bp.admin_tenant_trunks_providers', tid=tid_scope) }}" class="btn btn-outline-info btn-sm">Провайдеры площадки</a></p>
+  {% endif %}
   <p class="text-muted">
     Подключение к оператору связи. Провайдер выбирается из справочника
     площадки — своего добавить нельзя, это правка конфига Asterisk.
@@ -26,9 +30,12 @@
           <td>{{ row.callerid }}</td>
           <td><code>{{ row.endpoint_id }}</code></td>
           <td class="text-end">
+            <a href="{{ panel_for('trunks_bp.edit_trunk', endpoint_id=row.endpoint_id) }}"
+               class="btn btn-sm btn-outline-primary">Изменить</a>
             <form method="post" style="display:inline"
-                  action="{{ url_for('trunks_bp.delete_trunk', endpoint_id=row.endpoint_id) }}"
+                  action="{{ panel_for('trunks_bp.delete_trunk', endpoint_id=row.endpoint_id) }}"
                   onsubmit="return confirm('Удалить транк {{ provider.name }}?');">
+              {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
               <button class="btn btn-sm btn-outline-danger">Удалить</button>
             </form>
           </td>
@@ -50,7 +57,8 @@
   <div class="card mt-4">
     <div class="card-header">Добавить транк</div>
     <div class="card-body">
-      <form method="post" action="{{ url_for('trunks_bp.add_trunk') }}">
+      <form method="post" action="{{ panel_for('trunks_bp.add_trunk') }}">
+        {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
         <div class="row g-3">
           <div class="col-md-6">
             <label class="form-label" for="provider_id">Провайдер</label>

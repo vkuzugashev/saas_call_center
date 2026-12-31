@@ -45,6 +45,10 @@ def tenant_id():
 @login_required
 def webphone():
     tid = tenant_id()
+    if not tid:
+        flash('Пользователь не привязан к компании — веб-телефон недоступен.',
+              'danger')
+        return redirect(url_for('index'))
     with get_db() as session:
         rows = (session.query(TenantExtension)
                 .filter(TenantExtension.tenant_id == tid,

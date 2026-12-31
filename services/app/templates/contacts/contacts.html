@@ -7,11 +7,12 @@
 
 {% block content %}
 <h1>Контакты</h1>
+{% if tid_scope and platform_admin %}<p class="mb-2"><a href="{{ url_for('admin_bp.admin_tenant_contacts', tid=tid_scope) }}" class="btn btn-outline-secondary btn-sm">← к панели компании (контакты)</a></p>{% endif %}
 <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
    <!-- Фильтр: поиск + тип. Оба уходят на бэкенд, а не добираются в JS:
         человек, который видит список, не должен видеть чужие строки. -->
-   <form method="GET" action="{{ url_for('contacts_bp.contacts') }}"
-         class="d-flex flex-wrap gap-2">
+   <form method="GET" action="{{ panel_for('contacts_bp.contacts') }}"
+         class="d-flex flex-wrap gap-2">{% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
       <input type="text" name="search" placeholder="Номер или имя"
              class="form-control" style="width:auto"
              value="{% if search %}{{ search }}{% endif %}">
@@ -34,8 +35,9 @@
          {% endfor %}
       </select>
       <span id="callout-status" class="small"></span>
-      <a href="{{ url_for('contacts_bp.upload_contacts') }}" class="btn btn-outline-primary">Загрузить CSV</a>
-      <a href="{{ url_for('contacts_bp.download_contacts', search=search or '', contact_type=contact_type or '') }}"
+      <a href="{{ panel_for('contacts_bp.upload_contacts') }}" class="btn btn-outline-primary">Загрузить CSV</a>
+      <a href="{{ panel_for('contacts_bp.create_contact') }}" class="btn btn-success">Добавить контакт</a>
+      <a href="{{ url_for('contacts_bp.download_contacts', search=search or '', contact_type=contact_type or '') }}{% if request.args.tid %}&tid={{ request.args.tid }}{% endif %}"
          class="btn btn-primary">Выгрузить контакты (CSV)</a>
    </div>
 </div>
@@ -74,8 +76,8 @@
            <td>
                <button type="button" class="btn btn-success btn-sm call-btn"
                        data-phone="{{ contact.phone }}" data-name="{{ contact.name }}">Позвонить</button>
-               <a href="{{ url_for('contacts_bp.edit_contact', id=contact.id) }}" class="btn btn-primary btn-sm">Изменить</a>
-               <a href="{{ url_for('contacts_bp.delete_contact', id=contact.id) }}" class="btn btn-outline-danger btn-sm">Удалить</a>
+               <a href="{{ panel_for('contacts_bp.edit_contact', id=contact.id) }}" class="btn btn-primary btn-sm">Изменить</a>
+               <a href="{{ panel_for('contacts_bp.delete_contact', id=contact.id) }}" class="btn btn-outline-danger btn-sm">Удалить</a>
            </td>
        </tr>
        {% else %}

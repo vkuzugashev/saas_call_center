@@ -28,7 +28,7 @@ from sqlalchemy import func
 from models.model import (get_db, PJSIPAor, PJSIPAuth, PJSIPEndpoint,
                           Tenant, TenantExtension)
 from pages.auth import tenant_filter
-from pages.auth import admin_required, tenant_filter
+from pages.auth import admin_required, effective_tenant_id, tenant_filter, redirect_tid
 from pages.notify import maps_changed
 
 logger = logging.getLogger("extens")
@@ -58,7 +58,7 @@ def get_session():
 
 
 def tenant_id():
-    return getattr(current_user, 'tenant_id', None)
+    return effective_tenant_id()
 
 
 def scoped(query):
@@ -182,7 +182,7 @@ def create_exten():
                 TenantExtension.exten == exten).first()
             if exists:
                 flash(f'Номер {exten} уже занят.', 'danger')
-                return redirect(url_for('extens_bp.show_extens'))
+                return redirect_tid('extens_bp.show_extens', panel='admin_tenant_exten')
 
             try:
                 row = TenantExtension(
@@ -197,7 +197,7 @@ def create_exten():
                 session.commit()
                 maps_changed("extens")
                 flash(f'Номер {exten} создан. Reload не требуется.', 'success')
-                return redirect(url_for('extens_bp.show_extens'))
+                return redirect_tid('extens_bp.show_extens', panel='admin_tenant_exten')
             except Exception as exc:
                 session.rollback()
                 logger.error(f'Не удалось создать номер {exten}: {exc}')
@@ -218,7 +218,7 @@ def edit_exten(exten):
             TenantExtension.exten == exten).first()
         if not row:
             flash('Абонент не найден.', 'danger')
-            return redirect(url_for('extens_bp.show_extens'))
+            return redirect_tid('extens_bp.show_extens', panel='admin_tenant_exten')
 
         departments = scoped(session.query(TenantExtension.department)
                              .distinct()).all()
@@ -240,7 +240,7 @@ def edit_exten(exten):
                 session.commit()
                 maps_changed("extens")
                 flash(f'Номер {exten} обновлён.', 'success')
-                return redirect(url_for('extens_bp.show_extens'))
+                return redirect_tid('extens_bp.show_extens', panel='admin_tenant_exten')
             except Exception as exc:
                 session.rollback()
                 logger.error(f'Не удалось обновить {exten}: {exc}')
@@ -261,7 +261,7 @@ def delete_exten(exten):
             TenantExtension.exten == exten).first()
         if not row:
             flash('Абонент не найден.', 'danger')
-            return redirect(url_for('extens_bp.show_extens'))
+            return redirect_tid('extens_bp.show_extens', panel='admin_tenant_exten')
 
         if request.method == 'POST':
             endpoint_id = row.endpoint_id
@@ -275,7 +275,7 @@ def delete_exten(exten):
                 session.rollback()
                 logger.error(f'Не удалось удалить {exten}: {exc}')
                 flash(f'Ошибка при удалении: {exc}', 'danger')
-            return redirect(url_for('extens_bp.show_extens'))
+            return redirect_tid('extens_bp.show_extens', panel='admin_tenant_exten')
 
         return render_template('exten_delete_confirm.html', exten=row,
                                modules=current_app.config['modules'])
@@ -321,7 +321,7 @@ def extens_upload_csv():
     tid = tenant_id()
     if not tid:
         flash('Загрузка номеров доступна пользователю компании.', 'warning')
-        return redirect(url_for('extens_bp.show_extens'))
+        return redirect_tid('extens_bp.show_extens', panel='admin_tenant_exten')
 
     filepath = os.path.join(tempfile.gettempdir(), file.filename)
     file.save(filepath)
@@ -372,7 +372,7 @@ def extens_upload_csv():
             session.commit()
             maps_changed("extens")
         flash('Данные успешно загружены!', 'success')
-        return redirect(url_for('extens_bp.show_extens'))
+        return redirect_tid('extens_bp.show_extens', panel='admin_tenant_exten')
     except Exception as exc:
         logger.error(f'Ошибка при обработке файла абонентов: {exc}')
         flash(f'Ошибка при обработке файла: {exc}', 'danger')

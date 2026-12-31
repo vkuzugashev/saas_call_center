@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}{{ tenant.name }} — пользователи{% endblock %}
+{% block content %}
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — пользователи</h2>
+<table class="table table-sm"><thead><tr><th>id</th><th>email</th><th>ФИО</th><th>телефон</th><th>админ</th><th></th></tr></thead>
+<tbody>
+{% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td><td>{{ r[4] }}</td><td><a href="{{ panel_for('users_bp.edit_user', id=r[0]) }}" class="btn btn-primary btn-sm">Редактировать</a> <a href="{{ panel_for('users_bp.delete_user', id=r[0]) }}" class="btn btn-danger btn-sm">Удалить</a></td></tr>
+{% endfor %}</tbody></table>
+<p><a href="{{ panel_for('users_bp.create_user') }}" class="btn btn-success">Добавить пользователя</a> <a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% endblock %}

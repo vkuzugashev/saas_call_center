@@ -9,6 +9,7 @@
 <h1>Контакт</h1>
 
 <form method="POST">
+   {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
    <div class="mb-3">
        <label for="name" class="form-label">Имя</label>
        <input type="text" class="form-control" id="name" name="name"
@@ -47,7 +48,7 @@
    <div class="form-group row">
       <div class="col-sm-10">
          <button type="submit" class="btn btn-primary">Сохранить</button>
-         <a href="{{ url_for('contacts_bp.contacts') }}" class="btn btn-secondary ms-2">Отменить</a>
+         <a href="{{ panel_for('contacts_bp.contacts') }}" class="btn btn-secondary ms-2">Отменить</a>
       </div>
    </div>
 </form>

@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}{{ tenant.name }} — номера{% endblock %}
+{% block content %}
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — номера (tenant_extensions)</h2>
+<table class="table table-sm"><thead><tr><th>номер</th><th>endpoint</th><th>callerid</th><th>fio</th><th>webrtc</th><th></th></tr></thead>
+<tbody>
+{% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td><td>{{ r[4] }}</td><td><a href="{{ panel_for('extens_bp.edit_exten', exten=r[0]) }}" class="btn btn-primary btn-sm">Редактировать</a> <a href="{{ panel_for('extens_bp.delete_exten', exten=r[0]) }}" class="btn btn-danger btn-sm">Удалить</a></td></tr>
+{% endfor %}</tbody></table>
+<p><a href="{{ panel_for('extens_bp.create_exten') }}" class="btn btn-success">Добавить номер</a> <a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% endblock %}

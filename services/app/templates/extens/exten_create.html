@@ -8,6 +8,7 @@
 <h2>Создать нового SIP-абонента</h2>
 
 <form method="POST">
+    {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
     <div class="mb-3">
         <label for="exten" class="form-label">Номер (ID)</label>
         <input type="text" name="exten" class="form-control" id="exten" placeholder="101, 200 и т.д." required pattern="\d{3,5}" title="Только цифры, от 3 до 5">
@@ -48,6 +49,6 @@
     </div>
 
     <button type="submit" class="btn btn-success">Создать абонента</button>
-    <a href="{{ url_for('extens_bp.show_extens') }}" class="btn btn-secondary">Отмена</a>
+    <a href="{{ panel_for('extens_bp.show_extens') }}" class="btn btn-secondary">Отмена</a>
 </form>
 {% endblock %}

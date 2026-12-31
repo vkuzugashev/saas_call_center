@@ -2,13 +2,14 @@ import os
 import io
 import logging
 import csv
+import re
 from datetime import datetime
 import tempfile
 from flask import Blueprint, current_app, flash, make_response, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
 from sqlalchemy import or_
 from models.model import get_db, Contact, TenantExtension
-from pages.auth import tenant_filter
+from pages.auth import effective_tenant_id, tenant_filter, redirect_tid
 from pages.csvout import contacts_csv
 from pages.api import CONTACT_TYPES
 
@@ -23,8 +24,8 @@ def get_session():
 
 
 def tenant_id():
-    """Компания текущего пользователя; None — платформенный администратор."""
-    return getattr(current_user, 'tenant_id', None)
+    """Компания текущего запроса; None — платформенный администратор без scope."""
+    return effective_tenant_id()
 
 
 def scoped(query):
@@ -82,7 +83,7 @@ def edit_contact(id):
         contact = scoped(session.query(Contact)).filter(Contact.id == id).first()
         if not contact:
             flash('Контакт не найден.', 'danger')
-            return redirect(url_for('contacts_bp.contacts'))
+            return redirect_tid('contacts_bp.contacts', panel='admin_tenant_contacts')
 
         if request.method == 'POST':
             contact.name = request.form.get('name')
@@ -98,10 +99,50 @@ def edit_contact(id):
                 contact.contact_type = new_type
             session.commit()
             flash('Контакт успешно обновлен!', 'success')
-            return redirect(url_for('contacts_bp.contacts'))
+            return redirect_tid('contacts_bp.contacts', panel='admin_tenant_contacts')
 
     return render_template('edit_contact.html', contact=contact,
                            types=CONTACT_TYPES,
+                           modules=current_app.config['modules'])
+
+
+@contacts_bp.route('/contacts/new', methods=['GET', 'POST'])
+@login_required
+def create_contact():
+    tid = tenant_id()
+    if not tid:
+        flash('Создание контакта доступно пользователю компании.', 'warning')
+        return redirect_tid('contacts_bp.contacts', panel='admin_tenant_contacts')
+
+    if request.method == 'POST':
+        name = (request.form.get('name') or '').strip()
+        phone = (request.form.get('phone') or '').strip()
+        email = (request.form.get('email') or '').strip()
+        tags = (request.form.get('tags') or '').strip()
+        new_type = request.form.get('contact_type')
+        errors = []
+        if not name:
+            errors.append('Имя обязательно.')
+        if not phone or not re.match(r'^\d{11}$', phone):
+            errors.append('Телефон — 11 цифр.')
+        if new_type not in CONTACT_TYPES:
+            new_type = None
+
+        with get_session() as session:
+            if not errors:
+                dup = scoped(session.query(Contact)).filter(Contact.phone == phone).first()
+                if dup:
+                    errors.append('Этот номер уже есть в контактах компании.')
+                else:
+                    session.add(Contact(tenant_id=tid, name=name, phone=phone,
+                                        email=email, tags=tags, contact_type=new_type))
+                    session.commit()
+                    flash('Контакт создан.', 'success')
+                    return redirect_tid('contacts_bp.contacts', panel='admin_tenant_contacts')
+            for e in errors:
+                flash(e, 'danger')
+
+    return render_template('edit_contact.html', contact=None, types=CONTACT_TYPES,
                            modules=current_app.config['modules'])
 
 
@@ -112,13 +153,13 @@ def delete_contact(id):
         contact = scoped(session.query(Contact)).filter(Contact.id == id).first()
         if not contact:
             flash('Контакт не найден.', 'danger')
-            return redirect(url_for('contacts_bp.contacts'))
+            return redirect_tid('contacts_bp.contacts', panel='admin_tenant_contacts')
 
         if request.method == 'POST':
             session.delete(contact)
             session.commit()
             flash('Контакт успешно удален!', 'success')
-            return redirect(url_for('contacts_bp.contacts'))
+            return redirect_tid('contacts_bp.contacts', panel='admin_tenant_contacts')
     return render_template('delete_contact.html', contact=contact,
                            modules=current_app.config['modules'])
 
@@ -135,7 +176,7 @@ def download_contacts():
     tid = tenant_id()
     if not tid:
         flash('Выгрузка контактов доступна пользователю компании.', 'warning')
-        return redirect(url_for('contacts_bp.contacts'))
+        return redirect_tid('contacts_bp.contacts', panel='admin_tenant_contacts')
 
     with get_session() as session:
         text, _ = contacts_csv(session, tid,
@@ -172,7 +213,7 @@ def upload_contacts():
     tid = tenant_id()
     if not tid:
         flash('Загрузка контактов доступна пользователю компании.', 'warning')
-        return redirect(url_for('contacts_bp.contacts'))
+        return redirect_tid('contacts_bp.contacts', panel='admin_tenant_contacts')
 
     filepath = os.path.join(tempfile.gettempdir(), file.filename)
     file.save(filepath)
@@ -218,7 +259,7 @@ def upload_contacts():
                         ))
             session.commit()
         flash('Контакты успешно загружены!', 'success')
-        return redirect(url_for('contacts_bp.contacts'))
+        return redirect_tid('contacts_bp.contacts', panel='admin_tenant_contacts')
     except Exception as exc:
         logger.error(f'Ошибка при обработке файла контактов: {exc}')
         flash(f'Ошибка при обработке файла: {exc}', 'danger')

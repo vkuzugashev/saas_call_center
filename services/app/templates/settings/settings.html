@@ -71,7 +71,7 @@
    {% endif %}
 
    {% if is_admin %}
-   <form method="POST" action="{{ url_for('settings_bp.rotate_api_token') }}"
+   <form method="POST" action="{{ panel_for('settings_bp.rotate_api_token') }}"
          onsubmit="return confirm('Старый токен перестанет работать сразу. Продолжить?');">
       <button type="submit" class="btn btn-outline-primary">Сгенерировать новый</button>
    </form>
@@ -93,7 +93,7 @@
       Пустой URL = выключено, ни одного запроса не уходит.
    </p>
    {% if is_admin %}
-   <form method="POST" action="{{ url_for('settings_bp.save_webhook') }}">
+   <form method="POST" action="{{ panel_for('settings_bp.save_webhook') }}">
       <div class="mb-2">
          <label class="form-label" for="hook_url">Webhook URL</label>
          <input class="form-control" id="hook_url" name="url" type="url"

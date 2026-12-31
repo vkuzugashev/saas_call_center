@@ -49,7 +49,7 @@
                   </ul>
                </li>
                {% endif %}
-               {% if current_user.is_authenticated and current_user.is_admin %}
+               {% if current_user.is_authenticated and current_user.is_admin and current_user.tenant_id %}
                <li class="nav-item dropdown">
                   <a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown"
                      aria-expanded="false">
@@ -87,12 +87,15 @@
                   </ul>
                </li>
                {% endif %}
-               {% if current_user.is_authenticated and (platform_admin or current_user.is_admin) %}
+               {% if current_user.is_authenticated and platform_admin %}
                <li class="nav-item">
-                  <a class="nav-link" href="/admin">Площадка</a>
+                  <a class="nav-link" href="{{ url_for('admin_bp.admin_stats') }}">Статистика</a>
+               </li>
+               <li class="nav-item">
+                  <a class="nav-link" href="{{ url_for('admin_bp.admin_index') }}">Площадка</a>
                </li>
                {% endif %}
-               {% if current_user.is_authenticated %}
+               {% if current_user.is_authenticated and current_user.tenant_id %}
                <li class="nav-item">
                   <a class="nav-link" href="{{ url_for('webphone_bp.webphone') }}">Веб-телефон</a>
                </li>
@@ -108,6 +111,18 @@
       </div>
    </nav>
 
+<!-- scope компании: вверху всегда видно, какой сейчас тенант, и как
+         вернуться в панель компании (для админа площадки с ?tid=) -->
+    {% if tenant_scope %}
+    <div class="container-fluid bg-light border-bottom small py-1 d-flex align-items-center gap-2">
+        <span class="fw-bold">Компания:</span>
+        <span>{{ tenant_scope.name }}</span>
+        <span class="text-muted">({{ tenant_scope.id }})</span>
+        {% if tenant_scope.platform_admin %}
+        <a class="btn btn-sm btn-outline-primary ms-2" href="{{ url_for('admin_bp.admin_tenant', tid=tenant_scope.id) }}">панель компании</a>
+        {% endif %}
+    </div>
+    {% endif %}
    <!-- контент дочерних шаблонов -->
    <div class="container my-3">
       <!-- Блок для отображения сообщений -->
