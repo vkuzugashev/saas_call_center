@@ -28,6 +28,7 @@
             <th scope="col">Имя пользователя</th>
             <th scope="col">ФИО</th>
             <th scope="col">Телефон</th>
+            <th scope="col">SIP-номер</th>
             <th scope="col">Действия</th>
         </tr>
     </thead>
@@ -37,6 +38,7 @@
             <td>{{ user.username }}</td>
             <td>{{ user.fio }}</td>
             <td>{{ user.phone }}</td>
+            <td>{% if ext_by_user and ext_by_user.get(user.id) %}{{ ext_by_user.get(user.id) }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
             <td>
                 <a href="{{ panel_for('users_bp.edit_user', id=user.id) }}" class="btn btn-primary btn-sm">Редактировать</a>
                 <a href="{{ panel_for('users_bp.delete_user', id=user.id) }}" class="btn btn-danger">Удалить</a>

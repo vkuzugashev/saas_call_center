@@ -39,6 +39,17 @@
     </div>
 
     <div class="mb-3">
+        <label for="user_id" class="form-label">Сотрудник (аккаунт консоли)</label>
+        <select name="user_id" class="form-select" id="user_id">
+            <option value="">— без аккаунта —</option>
+            {% for u in tenant_users %}
+                <option value="{{ u.id }}">{{ u.fio or u.username }}</option>
+            {% endfor %}
+        </select>
+        <div class="form-text">Привязка номера к сотруднику из справочника «Пользователи». Если ФИО не указано, оно подтянется из аккаунта.</div>
+    </div>
+
+    <div class="mb-3">
         <label for="username" class="form-label">Логин</label>
         <input type="text" name="username" class="form-control" id="username" placeholder="Логин" required>
     </div>

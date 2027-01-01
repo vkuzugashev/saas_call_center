@@ -1,0 +1,168 @@
+"""Функциональный smoke CRM-фичи через контекст приложения (запуск ВНУТРИ контейнера
+scc-app: DB_HOST=mariadb резолвится, код в /app). Проверяет GET/POST /admin/crm
+(platform_admin), GET/POST /settings/crm (tenant_admin: выбор bitrix24+compose ->
+tenant_webhook.url собран; смена на amoCRM -> cfg перезаписан, url не тронут;
+выключение -> строка удалена; изоляция tenant), зеркало /tenant/<tid>/crm,
+отказ не-админу/не-платформеру.
+
+Запуск:
+    docker cp C:/workspace/saas_call_center/var/smoke_crm_http.py scc-app:/tmp/smoke_crm_http.py
+    docker exec scc-app python -u /tmp/smoke_crm_http.py
+"""
+import os
+import sys
+
+os.environ.setdefault('DB_DRIVER', 'mysql')
+os.environ.setdefault('DB_HOST', 'mariadb')
+os.environ.setdefault('DB_PORT', '3306')
+os.environ.setdefault('DB_USER', 'scc')
+os.environ.setdefault('DB_PWD', 'zmaWu419oJrESjqFGUc2dDsi')
+os.environ.setdefault('DB_NAME', 'call_center')
+
+sys.path.insert(0, '/app')
+
+import json
+from flask import session as flask_session
+
+from app import app  # noqa: E402
+from models.model import get_db  # noqa: E402
+
+PLATFORM_USER = '1'
+TENANT_ADMIN = '10073'
+OTHER_ADMIN = '10071'
+TID = 'acme-test'
+OTHER = 'smoke-q'
+
+fails = []
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def db(sql, params=None):
+    with get_db() as s:
+        return s.execute(sql, params or {}).fetchall()
+
+
+def call_view(view, path, method='GET', data=None, user_id=PLATFORM_USER, query_string=None):
+    with app.test_request_context(path, method=method, data=data or {},
+                                  query_string=query_string):
+        flask_session['user_id'] = user_id
+        flask_session['_user_id'] = user_id
+        try:
+            resp = view()
+        except Exception as e:
+            return 'EXC', repr(e)
+    return 'OK', resp
+
+
+def check(label, cond, detail=''):
+    if cond:
+        log('OK   ' + label)
+    else:
+        log('FAIL ' + label + (' :: ' + str(detail) if detail else ''))
+        fails.append(label)
+
+
+# ---- A. platform_admin GET /admin/crm (каталог с seed) ----
+code, out = call_view(app.view_functions['admin_bp.admin_crm'], '/admin/crm', 'GET')
+check('admin_crm GET render', code == 'OK' and 'каталог CRM' in out, out[:120])
+
+# ---- B. platform_admin POST add + delete дефиниции ----
+code, out = call_view(app.view_functions['admin_bp.admin_crm'], '/admin/crm', 'POST',
+                      {'action': 'add', 'crm_type': 'smoketest', 'label': 'SmokeTest',
+                       'variables': '[{"name":"x","label":"X","type":"text","secret":0}]'})
+check('admin_crm POST add -> redirect', code == 'OK', out)
+rows = db("SELECT id, crm_type, label FROM crm_defs WHERE crm_type='smoketest'")
+check('admin_crm add -> crm_defs row', len(rows) == 1 and rows[0][1] == 'smoketest', rows)
+new_id = rows[0][0] if rows else None
+if new_id:
+    code, out = call_view(app.view_functions['admin_bp.admin_crm'], '/admin/crm', 'POST',
+                          {'action': 'delete', 'id': str(new_id)})
+    rows2 = db("SELECT crm_type FROM crm_defs WHERE crm_type='smoketest'")
+    check('admin_crm delete -> crm_defs row gone', len(rows2) == 0, rows2)
+    aud = db("SELECT action FROM admin_audit WHERE action LIKE 'crm:def:%' ORDER BY id DESC LIMIT 5")
+    check('admin_crm audit crm:def:*', len(aud) >= 2, [a[0] for a in aud])
+# ---- C. tenant_admin GET /settings/crm (каталог + текущий выбор) ----
+code, out = call_view(app.view_functions['settings_bp.settings_crm'], '/settings/crm', 'GET',
+                      user_id=TENANT_ADMIN, query_string='tid=' + TID)
+check('settings_crm GET render tenant', code == 'OK' and 'Bitrix24' in out and 'amoCRM' in out, out[:120])
+
+# ---- D. POST выбор bitrix24 + compose_url -> tenant_crm + tenant_webhook.url собран ----
+code, out = call_view(app.view_functions['settings_bp.settings_crm'], '/settings/crm', 'POST',
+                      {'tid': TID, 'crm_type': 'bitrix24', 'domain': 'b24-acme.bitrix24.ru',
+                       'user_id': '7', 'webhook_code': 'secretcode', 'compose_url': '1'},
+                      user_id=TENANT_ADMIN)
+r = db("SELECT crm_type, cfg FROM tenant_crm WHERE tenant_id=%s", (TID,))
+check('settings_crm POST bitrix24 -> tenant_crm row', len(r) == 1 and r[0][0] == 'bitrix24', r)
+cfg = json.loads(r[0][1]) if isinstance(r[0][1], str) else (r[0][1] or {})
+check('settings_crm cfg whitelist (domain/user_id/webhook_code)', cfg == {'domain': 'b24-acme.bitrix24.ru', 'user_id': '7', 'webhook_code': 'secretcode'}, cfg)
+w = db("SELECT url FROM tenant_webhook WHERE tenant_id=%s", (TID,))
+check('settings_crm compose -> tenant_webhook.url собран', len(w) == 1 and w[0][0] == 'https://b24-acme.bitrix24.ru/rest/7/secretcode/', w)
+
+# ---- E. POST смена на amoCRM -> cfg перезаписан, webhook.url НЕ тронут ----
+code, out = call_view(app.view_functions['settings_bp.settings_crm'], '/settings/crm', 'POST',
+                      {'tid': TID, 'crm_type': 'amoCRM', 'subdomain': 'acme',
+                       'client_id': 'cid1', 'client_secret': 'cs1', 'redirect_uri': 'https://x'},
+                      user_id=TENANT_ADMIN)
+r = db("SELECT crm_type, cfg FROM tenant_crm WHERE tenant_id=%s", (TID,))
+check('settings_crm POST amoCRM -> crm_type перезаписан', len(r) == 1 and r[0][0] == 'amoCRM', r)
+cfg = json.loads(r[0][1]) if isinstance(r[0][1], str) else (r[0][1] or {})
+check('settings_crm cfg amoCRM (subdomain/client_id/client_secret/redirect_uri)', cfg == {'subdomain': 'acme', 'client_id': 'cid1', 'client_secret': 'cs1', 'redirect_uri': 'https://x'}, cfg)
+w2 = db("SELECT url FROM tenant_webhook WHERE tenant_id=%s", (TID,))
+check('settings_crm amoCRM -> webhook.url не тронут', len(w2) == 1 and w2[0][0] == 'https://b24-acme.bitrix24.ru/rest/7/secretcode/', w2)
+# ---- F. POST выключение (crm_type='') -> строка tenant_crm удалена ----
+code, out = call_view(app.view_functions['settings_bp.settings_crm'], '/settings/crm', 'POST',
+                      {'tid': TID, 'crm_type': ''}, user_id=TENANT_ADMIN)
+r = db("SELECT COUNT(*) FROM tenant_crm WHERE tenant_id=%s", (TID,))
+check('settings_crm POST off -> tenant_crm row deleted', r[0][0] == 0, r)
+w3 = db("SELECT url FROM tenant_webhook WHERE tenant_id=%s", (TID,))
+check('settings_crm off -> webhook.url остаётся (dispatch не трогаем)', len(w3) == 1, w3)
+
+# ---- G. изоляция tenant (smoke-q не видит/не пишет в acme-test) ----
+code, out = call_view(app.view_functions['settings_bp.settings_crm'], '/settings/crm', 'GET',
+                      user_id=OTHER_ADMIN, query_string='tid=' + OTHER)
+check('settings_crm GET smoke-q (каталог виден)', code == 'OK' and 'Bitrix24' in out)
+code, out = call_view(app.view_functions['settings_bp.settings_crm'], '/settings/crm', 'POST',
+                      {'tid': OTHER, 'crm_type': 'bitrix24', 'domain': 'q.bitrix24.ru',
+                       'user_id': '2', 'webhook_code': 'qcode', 'compose_url': '1'},
+                      user_id=OTHER_ADMIN)
+r_other = db("SELECT tenant_id, crm_type FROM tenant_crm WHERE tenant_id=%s", (OTHER,))
+r_acme = db("SELECT COUNT(*) FROM tenant_crm WHERE tenant_id=%s", (TID,))
+check('settings_crm изоляция: строка только у smoke-q, acme-test пуст', len(r_other) == 1 and r_other[0][1] == 'bitrix24' and r_acme[0][0] == 0, (r_other, r_acme))
+
+# ---- H. зеркало /tenant/<tid>/crm: endpoint + GET 200 платформером + POST upsert ----
+eps = [e for e in app.url_map.iter_rules() if e.endpoint == 'admin_tenant_crm']
+check('mirror endpoint admin_tenant_crm зарегистрирован', len(eps) == 1, [str(e) for e in eps])
+client = app.test_client()
+with client.session_transaction() as s:
+    s['user_id'] = PLATFORM_USER
+    s['_user_id'] = PLATFORM_USER
+r = client.get('/tenant/' + TID + '/crm', follow_redirects=False)
+check('mirror GET /tenant/<tid>/crm -> 200 (platform admin)', r.status_code == 200, r.status_code)
+r2 = client.post('/tenant/' + TID + '/crm', data={'crm_type': 'bitrix24', 'domain': 'mirror.bitrix24.ru',
+                                                  'user_id': '9', 'webhook_code': 'mcode', 'compose_url': '1'},
+                 follow_redirects=False)
+check('mirror POST /tenant/<tid>/crm -> 302', r2.status_code in (302, 303), r2.status_code)
+rm = db("SELECT crm_type, cfg FROM tenant_crm WHERE tenant_id=%s", (TID,))
+check('mirror POST -> tenant_crm upsert (scope из path tid)', len(rm) == 1 and rm[0][0] == 'bitrix24', rm)
+
+# ---- негатив: tenant admin на /admin/crm -> отказ (не рендер каталога) ----
+code, out = call_view(app.view_functions['admin_bp.admin_crm'], '/admin/crm', 'GET',
+                      user_id=TENANT_ADMIN)
+check('admin_crm GET tenant-admin -> не рендер (platform_admin_required)', 'каталог CRM' not in str(out), out[:80])
+
+# ---- негатив: не-админ на /settings/crm -> отказ ----
+code, out = call_view(app.view_functions['settings_bp.settings_crm'], '/settings/crm', 'GET',
+                      user_id='10003')
+check('settings_crm GET не-админ -> не рендер', 'CRM — интеграция' not in str(out))
+
+# ---- почистить тестовые строки (smoke-q, acme-test mirror url) ----
+with get_db() as s:
+    s.execute("DELETE FROM tenant_crm WHERE tenant_id=%s", (OTHER,))
+    s.execute("DELETE FROM tenant_webhook WHERE tenant_id=%s AND url LIKE 'mirror%'", (TID,))
+    s.commit()
+
+print('\nRESULT:', 'ALL OK' if not fails else 'FAIL ' + str(fails))
+sys.exit(1 if fails else 0)

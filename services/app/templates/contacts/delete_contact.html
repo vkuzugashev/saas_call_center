@@ -4,14 +4,14 @@
 {% block title %}Удаление контакта{% endblock %}
 
 {% block content %}
-<h1>Удаление контакта</h1>
+<h2>Удаление контакта</h2>
 
 <p>Вы уверены, что хотите удалить контакт {{ contact.name }}?</p>
 
 <form action="{{ panel_for('contacts_bp.delete_contact', id=contact.id) }}" method="POST">
    {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
-   <button type="submit" class="btn btn-danger">Удалить</button>
-   <a href="{{ panel_for('contacts_bp.contacts') }}" class="btn btn-secondary">Нет, вернуться</a>
+   <button type="submit" class="btn btn-outline-danger">Удалить</button>
+   <a href="{{ panel_for('contacts_bp.contacts') }}" class="btn btn-outline-secondary">Нет, вернуться</a>
 </form>
 {% endblock %}
 

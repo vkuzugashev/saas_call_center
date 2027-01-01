@@ -2,9 +2,9 @@
 {% block title %}{{ tenant.name }} — регистрации{% endblock %}
 {% block content %}
 <h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — регистрации устройств (ps_contacts)</h2>
-<table class="table table-sm"><thead><tr><th>id</th><th>reg_server</th><th>expiration_time</th><th>user_agent</th></tr></thead>
+<div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>id</th><th>reg_server</th><th>expiration_time</th><th>user_agent</th></tr></thead>
 <tbody>
 {% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td></tr>
-{% endfor %}</tbody></table>
-<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% endfor %}</tbody></table></div>
+<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}" class="btn btn-outline-secondary btn-sm">← к компании</a></p>
 {% endblock %}

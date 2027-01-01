@@ -9,23 +9,24 @@
     <div class="col-auto"><input name="max_extensions" class="form-control" type="number" value="5" min="1"></div>
     <div class="col-auto"><input name="max_trunks" class="form-control" type="number" value="1" min="0"></div>
     <div class="col-auto"><input name="monthly_call_limit" class="form-control" type="number" value="100" min="0"></div>
-    <div class="col-auto"><button class="btn btn-success" onclick="return confirm('Создать компанию?')">Создать компанию</button></div>
+    <div class="col-auto"><button class="btn btn-primary" onclick="return confirm('Создать компанию?')">Создать компанию</button></div>
 </form>
+<div class="mb-3"><a class="btn btn-outline-secondary" href="{{ url_for('admin_bp.admin_crm') }}">CRM-каталог (bitrix24 / amoCRM)</a></div>
 <form class="row g-2 mb-3" method="get"><div class="col-auto">
     <input name="q" class="form-control" placeholder="поиск по id/имени" value="{{ q or '' }}"></div>
 <div class="col-auto"><button class="btn btn-primary">искать</button></div></form>
-<table class="table table-sm table-hover">
+<div class="table-responsive"><table class="table table-sm table-hover">
 <thead><tr><th>id</th><th>имя</th><th>план</th><th>статус</th><th>создан</th><th>users</th><th>номера</th>
 <th>контакты</th><th>DID</th><th>транки</th><th>очереди</th><th>звонки/мес</th><th>последний</th>
-<th>рег</th></tr></thead>
+<th>рег</th><th>действия</th></tr></thead>
 <tbody>
 {% for r in rows %}<tr><td><a href="{{ url_for('admin_bp.admin_tenant', tid=r.id) }}">{{ r.id }}</a></td><td>{{ r.name }}</td>
 <td>{{ r.plan }}</td><td>{{ r.status }}</td><td>{{ r.created_at }}</td>
 <td>{{ r.users_n }}</td><td>{{ r.exten_n }}</td><td>{{ r.contacts_n }}</td>
 <td>{{ r.did_n }}</td><td>{{ r.trunks_n }}</td><td>{{ r.queues_n }}</td>
 <td>{{ r.calls_month }}</td><td>{{ r.last_call }}</td>
-<td>{{ r.reg_ok }}/{{ r.reg_total }}</td></tr>
-{% endfor %}</tbody></table>
+<td>{{ r.reg_ok }}/{{ r.reg_total }}</td><td><a class="btn btn-outline-primary btn-sm" href="{{ url_for('admin_bp.admin_tenant_edit', tid=r.id) }}">Изменить</a>&nbsp;<form method="post" action="{{ url_for('admin_bp.admin_tenant_delete', tid=r.id) }}" class="d-inline"><button class="btn btn-outline-danger btn-sm" onclick="return confirm('Удалить компанию {{ r.id }} со всеми данными?')">Удалить</button></form></td></tr>
+{% endfor %}</tbody></table></div>
 <p>Всего: {{ total }} · фильтр: «{{ q or '' }}» · лимит 50</p>
 {% else %}
 <div class="alert alert-warning">Раздел «Площадка» доступен только администратору площадки.</div>

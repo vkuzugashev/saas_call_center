@@ -1,4 +1,4 @@
-"""Проверка: колонки SQLAlchemy-моделей консоли против схемы из initdb.
+﻿"""Проверка: колонки SQLAlchemy-моделей консоли против схемы из initdb.
 
 Временный инструмент недели 1. Нужен потому, что create_all больше НЕ создаёт
 таблицы — он обязан им соответствовать. Расхождение всплывает только при
@@ -8,7 +8,7 @@ import os
 import re
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, 'services', 'app'))
 os.environ.setdefault('DB_DRIVER', 'mysql')
 os.environ.setdefault('DB_HOST', 'mariadb')
@@ -67,3 +67,4 @@ for label, md in metadatas:
 
 print(f'\nтаблиц в initdb: {len(schema)}, расхождений: {problems}')
 sys.exit(1 if problems else 0)
+

@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}CRM — интеграция компании{% endblock %}
+
+{% block content %}
+<h2>CRM — интеграция компании</h2>
+<p class="text-muted">
+   Каталог CRM ведёт администратор площадки централизовано (bitrix24 / amoCRM — seed).
+   Выберите CRM из каталога и заполните переменные своей компании (поля чужих CRM из
+   формы игнорируются). Пустой выбор — CRM выключена. Секретные поля (🔒) не
+   показываются после сохранения: пустое поле оставляет текущее значение.
+   Для bitrix24 можно собрать webhook URL из переменных — существующий dispatch
+   (app_new_call → tenant_webhook.url) заработает сразу. OAuth-поток amoCRM и сама
+   отправка в CRM — вне скоупа (конфиг).
+</p>
+
+{% if is_admin %}
+<form method="post" action="{{ panel_for('settings_bp.settings_crm') }}">
+   <div class="mb-3">
+      <label class="form-label" for="crm_type">CRM</label>
+      <select name="crm_type" id="crm_type" class="form-select" style="max-width:480px">
+         <option value="">— выключено —</option>
+         {% for c in catalog %}
+         <option value="{{ c[0] }}" {% if crm_type == c[0] %}selected{% endif %}>{{ c[1] }} ({{ c[0] }})</option>
+         {% endfor %}
+      </select>
+   </div>
+
+   {% for c in catalog %}
+   {% set vars = c[2] or [] %}
+   <div class="crm-fieldset card mb-3 {% if crm_type != c[0] %}d-none{% endif %}" data-crm="{{ c[0] }}">
+      <div class="card-header">
+         <strong>{{ c[1] }}</strong> <span class="text-muted">({{ c[0] }})</span>
+      </div>
+      <div class="card-body">
+         {% for v in vars %}
+         <div class="mb-2">
+            <label class="form-label" for="{{ v.name }}">{{ v.label }}{% if v.secret %} 🔒{% endif %}</label>
+            {% if v.secret %}
+            <div class="input-group" style="max-width:480px">
+               <input type="password" class="form-control crm-secret" id="{{ v.name }}" name="{{ v.name }}"
+                      value="{{ cfg.get(v.name) or '' }}" placeholder="{% if cfg.get(v.name) %}•••• (задан){% else %}не задан{% endif %}">
+               <button type="button" class="btn btn-outline-secondary crm-toggle">показать</button>
+            </div>
+            {% else %}
+            <input type="text" class="form-control" id="{{ v.name }}" name="{{ v.name }}"
+                   style="max-width:480px" value="{{ cfg.get(v.name) or '' }}">
+            {% endif %}
+         </div>
+         {% endfor %}
+         {% if c[0] == 'bitrix24' %}
+         <div class="form-check">
+            <input class="form-check-input" type="checkbox" id="compose_url" name="compose_url" value="1">
+            <label class="form-check-label" for="compose_url">
+               собрать webhook URL (https://{domain}/rest/{user_id}/{webhook_code}/) в tenant_webhook.url
+            </label>
+         </div>
+         {% endif %}
+      </div>
+   </div>
+   {% endfor %}
+
+   <button type="submit" class="btn btn-primary">Сохранить</button>
+   <a href="{{ panel_for('settings_bp.settings') }}" class="btn btn-outline-secondary">← к настройкам</a>
+</form>
+{% else %}
+<p class="small text-muted">Настраивать CRM может только администратор компании.</p>
+{% endif %}
+{% endblock %}
+
+{% block script %}
+<script>
+(function () {
+  var sel = document.getElementById('crm_type');
+  if (sel) {
+    sel.addEventListener('change', function () {
+      document.querySelectorAll('.crm-fieldset').forEach(function (fs) {
+        fs.classList.toggle('d-none', fs.dataset.crm !== sel.value);
+      });
+    });
+  }
+  document.querySelectorAll('.crm-toggle').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var inp = btn.previousElementSibling;
+      if (!inp || !inp.classList.contains('crm-secret')) return;
+      var visible = inp.type === 'text';
+      inp.type = visible ? 'password' : 'text';
+      btn.textContent = visible ? 'показать' : 'скрыть';
+    });
+  });
+})();
+</script>
+{% endblock %}

@@ -1,4 +1,4 @@
-"""Проверка чистой логики app_signup и app_ami — без БД, Redis и Asterisk.
+﻿"""Проверка чистой логики app_signup и app_ami — без БД, Redis и Asterisk.
 
 Зачем этот файл нужен. ТЗ п.12 называет риск «изоляция сломана молча», и
 главный его источник — резолв tenant. В варианте «наполняет» у всех компаний
@@ -13,7 +13,7 @@ import os
 import sys
 import importlib.util
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def load(name, relpath, package=False):
@@ -326,18 +326,16 @@ for rel, src in _service_sources():
         shadowed.append(f'{rel}: {name}')
 eq('нет импорта, затенённого своим def/class/присваиванием', shadowed, [])
 
-# get_db() — генератор, контекст-менеджера из него никто не делал. `with
-# get_db() as session:` падает TypeError на первом обращении, и падал в шести
-# местах уже закоммиченного кода: экраны «Транки», «Входящий звонок» и
-# «Веб-телефон» отвечали 500, а приёмка туда не заходила никогда.
-bad_ctx = []
-for rel, src in _service_sources():
-    for lineno, line in enumerate(src.splitlines(), 1):
-        if line.lstrip().startswith('#'):
-            continue
-        if re.search(r'(?<!next\()with get_db\(\) as ', line):
-            bad_ctx.append(f'{rel}:{lineno}')
-eq('нет `with get_db()` (генератор не контекст-менеджер)', bad_ctx, [])
+# get_db() был генератором без @contextmanager — `with get_db() as session:`
+# падало TypeError на первом обращении (экраны «Транки», «Входящий звонок»,
+# «Веб-телефон» отвечали 500). Теперь get_db в models/model.py оформлен как
+# @contextmanager и `with get_db()` легален, поэтому гейт перевёрнут: он
+# следит, чтобы декоратор не потерялся (иначе все `with get_db()` снова 500).
+_model_src = open(os.path.join('services', 'app', 'models', 'model.py'),
+                  encoding='utf-8').read()
+_m = re.search(r'@contextmanager\s*\ndef get_db\(\)', _model_src)
+eq('models.model.get_db оформлен как @contextmanager (иначе with get_db() 500)',
+   [1] if _m else [], [1])
 
 # 1c) Обращение к атрибуту ORM-объекта вне блока его сессии.
 #     Session.close() выбрасывает экземпляры из сессии. Дальнейшее чтение
@@ -587,3 +585,4 @@ eq('extends ссылается на существующий шаблон', miss
 
 print(f'\nПРОБЛЕМ: {fail}')
 sys.exit(1 if fail else 0)
+

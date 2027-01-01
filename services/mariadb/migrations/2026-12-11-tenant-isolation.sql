@@ -63,13 +63,15 @@ CREATE TABLE IF NOT EXISTS tenant_extensions (
     department VARCHAR(100) NOT NULL DEFAULT '',
     webrtc_enabled TINYINT(1) NOT NULL DEFAULT 1,
     is_trunk TINYINT(1) NOT NULL DEFAULT 0,
+    user_id INT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                            ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant_id, exten),
     UNIQUE KEY uq_te_endpoint_id (endpoint_id),
     KEY idx_te_tenant_id (tenant_id),
-    KEY idx_te_department (tenant_id, department)
+    KEY idx_te_department (tenant_id, department),
+    KEY idx_te_user_id (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS tenant_inbound_config (

@@ -21,9 +21,10 @@
         </select>
       </div>
       <div class="col-md-6">
-        <label class="form-label" for="did">Городской номер</label>
+        <label class="form-label" for="did">Номер транка (входящий DID)</label>
         <input class="form-control" id="did" name="did" required
                value="{{ row.callerid }}">
+        <div class="form-text">Привязан к транку как входящий DID — отдельно в форме DID его вводить не нужно.</div>
       </div>
       <div class="col-md-6">
         <label class="form-label" for="login">Логин у провайдера</label>

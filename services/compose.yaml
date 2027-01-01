@@ -226,6 +226,7 @@ services:
     container_name: scc-app_ami
     environment:
       SERVICE_NAME: app_ami
+      APP_CALL_SHARDS: ${APP_CALL_REPLICAS:-3}
     env_file:
       - ./.env
     # mariadb здесь обязательна: app_ami читает tenant_context_map на каждом
@@ -257,10 +258,21 @@ services:
     build:
       context: ./app_call
       dockerfile: Dockerfile
-    container_name: scc-app_call
+    # Реплики делят очередь events: перекладывание событий в calls — самое
+    # горячее место конвейера (4 события на звонок). Состояние только в Redis,
+    # поэтому горизонтальное масштабирование безопасно. container_name убран —
+    # со scale имена генерируются (scc-app_call-N).
+    # Шардированный direct exchange events_direct: каждая реплика занимает
+    # свободный шард app_call-<i> (Redis SET NX), издатель (app_ami) считает
+    # md5(uniqueid) % N — все события одного звонка в одну очередь с одним
+    # консумером и prefetch=1: порядок событий звонка гарантирован.
+    # ВАЖНО: APP_CALL_SHARDS должно совпадать с APP_CALL_REPLICAS; менять
+    # число шардов на лету нельзя — звонки переедут между очередями.
     environment:
       SERVICE_NAME: app_call
-      LOG_LEVEL: DEBUG
+      LOG_LEVEL: INFO
+      APP_CALL_SHARDS: ${APP_CALL_REPLICAS:-3}
+      APP_CALL_PREFETCH: ${APP_CALL_PREFETCH:-1}
     env_file:
       - ./.env
     depends_on:
@@ -269,6 +281,8 @@ services:
       redis:
         condition: service_healthy
     restart: unless-stopped
+    deploy:
+      replicas: ${APP_CALL_REPLICAS:-3}
     healthcheck:
       <<: *heartbeat
 
@@ -277,7 +291,9 @@ services:
     build:
       context: ./app_db
       dockerfile: Dockerfile
-    container_name: scc-app_db
+    # Несколько воркеров делят одну очередь calls: RabbitMQ раздаёт сообщения
+    # по round-robin, пропускная способность растёт линейно до предела БД.
+    # container_name убран — со scale имена генерируются (scc-app_db-N).
     environment:
       SERVICE_NAME: app_db
     env_file:
@@ -290,6 +306,8 @@ services:
       redis:
         condition: service_healthy
     restart: unless-stopped
+    deploy:
+      replicas: ${APP_DB_REPLICAS:-3}
     healthcheck:
       <<: *heartbeat
 

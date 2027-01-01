@@ -1,12 +1,9 @@
 {% extends 'base.html' %}
 
 {% block content %}
-<div class="container py-4">
-  <h1 class="h3 mb-1">Транки</h1>
+
+  <h2>Транки</h2>
   {% if tid_scope and platform_admin %}<p class="mb-2"><a href="{{ url_for('admin_bp.admin_tenant_trunks', tid=tid_scope) }}" class="btn btn-outline-secondary btn-sm">← к панели компании (транки)</a></p>{% endif %}
-  {% if tid_scope %}
-    <p class="mb-2"><a href="{{ url_for('admin_bp.admin_tenant_trunks_providers', tid=tid_scope) }}" class="btn btn-outline-info btn-sm">Провайдеры площадки</a></p>
-  {% endif %}
   <p class="text-muted">
     Подключение к оператору связи. Провайдер выбирается из справочника
     площадки — своего добавить нельзя, это правка конфига Asterisk.
@@ -16,10 +13,57 @@
     Использовано {{ used }} из {{ limit }} по тарифу.
     {% if used >= limit %}Смена тарифа увеличит лимит.{% endif %}
   </div>
+{% if used < limit %}
+  <div class="card mb-3">
+    <div class="card-header">Добавить транк</div>
+    <div class="card-body">
+      <form method="post" action="{{ panel_for('trunks_bp.add_trunk') }}">
+        {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
+        <div class="row g-3">
+          <div class="col-md-6">
+            <label class="form-label" for="provider_id">Провайдер</label>
+            <select class="form-select" id="provider_id" name="provider_id" required>
+              <option value="">— выберите —</option>
+              {% for p in providers %}
+                <option value="{{ p.id }}">{{ p.name }}</option>
+              {% endfor %}
+            </select>
+            {% if not providers %}
+              <div class="form-text text-danger">
+                Справочник пуст — добавьте провайдера заявкой площадке.
+              </div>
+            {% endif %}
+          </div>
+          <div class="col-md-6">
+            <label class="form-label" for="did">Номер транка (входящий DID)</label>
+            <input class="form-control" id="did" name="did" required
+                   placeholder="+74951234567">
+            <div class="form-text">Привяжется к транку как входящий DID автоматически — отдельно в форме DID его вводить не нужно.</div>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label" for="login">Логин у провайдера</label>
+            <input class="form-control" id="login" name="login" required>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label" for="password">Пароль</label>
+            <input class="form-control" type="password" id="password"
+                   name="password" required autocomplete="off">
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary mt-3">Добавить</button>
+      </form>
+    </div>
+    <div class="card-footer text-muted small">
+      После сохранения Asterisk сам зарегистрируется у провайдера —
+      <code>pjsip show registrations</code> должен показать Registered
+      без какого-либо reload.
+    </div>
+  </div>
+  {% endif %}
 
-  <table class="table align-middle">
+  <div class="table-responsive"><table class="table table-sm table-hover align-middle">
     <thead>
-      <tr><th>Провайдер</th><th>Логин</th><th>Городской номер</th>
+      <tr><th>Провайдер</th><th>Логин</th><th>Номер (DID)</th>
           <th>Endpoint</th><th></th></tr>
     </thead>
     <tbody>
@@ -44,7 +88,7 @@
         <tr><td colspan="5" class="text-muted">Транков пока нет.</td></tr>
       {% endfor %}
     </tbody>
-  </table>
+  </table></div>
 
   {% if dids %}
     <p class="small text-muted">
@@ -53,51 +97,5 @@
     </p>
   {% endif %}
 
-  {% if used < limit %}
-  <div class="card mt-4">
-    <div class="card-header">Добавить транк</div>
-    <div class="card-body">
-      <form method="post" action="{{ panel_for('trunks_bp.add_trunk') }}">
-        {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
-        <div class="row g-3">
-          <div class="col-md-6">
-            <label class="form-label" for="provider_id">Провайдер</label>
-            <select class="form-select" id="provider_id" name="provider_id" required>
-              <option value="">— выберите —</option>
-              {% for p in providers %}
-                <option value="{{ p.id }}">{{ p.name }}</option>
-              {% endfor %}
-            </select>
-            {% if not providers %}
-              <div class="form-text text-danger">
-                Справочник пуст — добавьте провайдера заявкой площадке.
-              </div>
-            {% endif %}
-          </div>
-          <div class="col-md-6">
-            <label class="form-label" for="did">Городской номер</label>
-            <input class="form-control" id="did" name="did" required
-                   placeholder="+74951234567">
-          </div>
-          <div class="col-md-6">
-            <label class="form-label" for="login">Логин у провайдера</label>
-            <input class="form-control" id="login" name="login" required>
-          </div>
-          <div class="col-md-6">
-            <label class="form-label" for="password">Пароль</label>
-            <input class="form-control" type="password" id="password"
-                   name="password" required autocomplete="off">
-          </div>
-        </div>
-        <button type="submit" class="btn btn-primary mt-3">Добавить</button>
-      </form>
-    </div>
-    <div class="card-footer text-muted small">
-      После сохранения Asterisk сам зарегистрируется у провайдера —
-      <code>pjsip show registrations</code> должен показать Registered
-      без какого-либо reload.
-    </div>
-  </div>
-  {% endif %}
-</div>
+  
 {% endblock %}

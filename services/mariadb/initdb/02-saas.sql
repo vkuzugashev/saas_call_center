@@ -20,6 +20,7 @@ CREATE TABLE trunk_providers (
     port       INT          NOT NULL DEFAULT 5060,
     scheme     VARCHAR(10)  NOT NULL DEFAULT 'sip',
     allow      VARCHAR(100) NOT NULL DEFAULT 'alaw,ulaw',
+    description VARCHAR(255) NULL,
     active     TINYINT(1)   NOT NULL DEFAULT 1,
     created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -147,13 +148,17 @@ CREATE TABLE tenant_extensions (
     -- а не в ps_endpoints: у sorcery нет поля «провайдер», а экрану «Транки»
     -- нужно показывать имя провайдера рядом с номером.
     provider_id    INT         DEFAULT NULL,
+    -- Связь с аккаунтом консоли (users.id): один сотрудник = один человек.
+    -- Nullable — номер без аккаунта и аккаунт без номера допустимы.
+    user_id        INT         DEFAULT NULL,
     created_at     DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at     DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP
                               ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant_id, exten),
     UNIQUE KEY uq_te_endpoint_id (endpoint_id),
     KEY idx_te_tenant_id (tenant_id),
-    KEY idx_te_department (tenant_id, department)
+    KEY idx_te_department (tenant_id, department),
+    KEY idx_te_user_id (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ------------------------------------------------------- tenant_inbound_config

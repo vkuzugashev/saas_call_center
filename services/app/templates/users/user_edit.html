@@ -10,48 +10,91 @@
 {% endblock %}
 
 {% block content %}
-<h1>
+<h2>
    {% if user %}
    Редактирование пользователя
    {% else %}
    Создание нового пользователя
    {% endif %}
-</h1>
+</h2>
 
 <form method="POST">
    {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}
+   <h4 class="mt-2">Аккаунт консоли</h4>
    <div class="form-group row">
-      <label for="username" class="col-sm-2 col-form-label">Имя пользователя:</label>
+      <label for="username" class="col-sm-2 col-form-label">Логин (email):</label>
       <div class="col-sm-10">
          <input type="text" class="form-control" id="username" name="username"
             value="{% if user %}{{ user.username }}{% endif %}" required>
+         <small class="form-text text-muted">Этот же логин используется как SIP-username софтона.</small>
       </div>
    </div>
    <div class="form-group row">
       <label for="fio" class="col-sm-2 col-form-label">ФИО:</label>
       <div class="col-sm-10">
-         <input type="text" class="form-control" id="fio" name="fio" value="{% if user %}{{ user.fio }}{% endif %}"
+         <input type="text" class="form-control" id="fio" name="fio" value="{% if user %}{{ user.fio }}{% elif prefill is defined and prefill.fio %}{{ prefill.fio }}{% endif %}"
             required>
       </div>
    </div>
    <div class="form-group row">
-      <label for="phone" class="col-sm-2 col-form-label">Телефон:</label>
+      <label for="phone" class="col-sm-2 col-form-label">Внешний телефон:</label>
       <div class="col-sm-10">
          <input type="text" class="form-control" id="phone" name="phone"
             value="{% if user %}{{ user.phone }}{% endif %}" required>
+         <small class="form-text text-muted">Городской/мобильный номер сотрудника (не внутренний SIP).</small>
+      </div>
+   </div>
+   <div class="form-group row">
+      <label for="is_admin" class="col-sm-2 col-form-label">Администратор:</label>
+      <div class="col-sm-10">
+         <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="is_admin" name="is_admin" value="1" {% if user and user.is_admin %}checked{% endif %}>
+            <label class="form-check-label" for="is_admin">Администратор компании</label>
+         </div>
       </div>
    </div>
    <div class="form-group row">
       <label for="password" class="col-sm-2 col-form-label">Пароль:</label>
       <div class="col-sm-10">
          <input type="password" class="form-control" id="password" name="password" value="">
-         <small class="form-text text-muted">Оставьте поле пустым, если хотите оставить старый пароль.</small>
+         <small class="form-text text-muted">Один пароль для консоли и софтона: сохраняется в users (bcrypt) и в SIP-аккаунте. Оставьте пустым, чтобы не менять.</small>
+      </div>
+   </div>
+
+   <h4 class="mt-4">Внутренний SIP-номер <small class="text-muted">(необязательно)</small></h4>
+   <div class="form-group row">
+      <label for="exten" class="col-sm-2 col-form-label">Внутренний номер:</label>
+      <div class="col-sm-10">
+         <input type="text" class="form-control" id="exten" name="exten"
+            value="{% if ext %}{{ ext.exten }}{% elif prefill is defined and prefill.exten %}{{ prefill.exten }}{% endif %}"
+            pattern="\d{3,5}" placeholder="Введите номер, например 101">
+         <small class="form-text text-muted">
+            {% if ext %}Чтобы отвязать номер — очистите это поле: номер будет удалён. Сменить номер на другой нельзя.{% else %}Оставьте пустым, если сотруднику не нужен SIP-номер.{% endif %}
+         </small>
       </div>
    </div>
    <div class="form-group row">
-      <div class=col-sm-10">
+      <label for="department" class="col-sm-2 col-form-label">Отдел:</label>
+      <div class="col-sm-10">
+         <input type="text" class="form-control" id="department" name="department"
+            value="{% if ext %}{{ ext.department }}{% elif prefill is defined and prefill.department %}{{ prefill.department }}{% endif %}">
+      </div>
+   </div>
+   <div class="form-group row">
+      <label for="webrtc" class="col-sm-2 col-form-label">WebRTC:</label>
+      <div class="col-sm-10">
+         <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="webrtc" name="webrtc" value="1"
+               {% if (ext and ext.webrtc_enabled) or not ext %}checked{% endif %}>
+            <label class="form-check-label" for="webrtc">Звонки в браузере (WebRTC)</label>
+         </div>
+      </div>
+   </div>
+
+   <div class="form-group row">
+      <div class="col-sm-10">
          <button type="submit" class="btn btn-primary mr-2">{% if user %}Обновить{% else %}Создать{% endif %}</button>
-         <a href="{{ panel_for('users_bp.show_users') }}" class="btn btn-secondary mr-2">Отменить</a>
+         <a href="{{ panel_for('users_bp.show_users') }}" class="btn btn-outline-secondary mr-2">Отменить</a>
       </div>
    </div>
 </form>

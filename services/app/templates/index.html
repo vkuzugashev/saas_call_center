@@ -1,6 +1,7 @@
 {% extends 'base.html' %}
 
 {% block content %}
+{% if not platform_admin %}
 <!-- Кнопка-триггер модального окна -->
 <button type="button" class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#callModal">
   Открыть
@@ -80,7 +81,7 @@
       </div>
     </div>
   </div>
-  
+{% endif %}
 {% endblock %}
 
 {% block script %}

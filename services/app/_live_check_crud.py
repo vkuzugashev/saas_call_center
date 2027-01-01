@@ -94,9 +94,11 @@ ok &= check('legacy /admin -> 302 /tenants', st == 302 and loc.endswith('/tenant
 st, body, loc = get('/admin/tenant/acme-test')
 ok &= check('legacy /admin/tenant/<tid> -> 302 /tenant/<tid>', st == 302 and loc.endswith('/tenant/acme-test'), 'st=' + str(st) + ' loc=' + loc)
 st, body, loc = get('/admin/stats')
-ok &= check('legacy /admin/stats -> 302 /tenants/stats', st == 302 and loc.endswith('/tenants/stats'), 'st=' + str(st) + ' loc=' + loc)
+ok &= check('legacy /admin/stats -> 302 /stats', st == 302 and loc.endswith('/stats'), 'st=' + str(st) + ' loc=' + loc)
 st, body, loc = get('/tenants/stats')
-ok &= check('platform /tenants/stats 200', st == 200, 'st=' + str(st))
+ok &= check('legacy /tenants/stats -> 302 /stats', st == 302 and loc.endswith('/stats'), 'st=' + str(st) + ' loc=' + loc)
+st, body, loc = get('/stats')
+ok &= check('platform /stats 200', st == 200, 'st=' + str(st))
 
 # --- contacts CRUD (mirror route) ---
 st, body, loc = get('/tenant/acme-test/contacts/new')

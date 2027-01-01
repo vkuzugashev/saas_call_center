@@ -3,26 +3,34 @@
 {% block content %}
 <h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — DID</h2>
 
+<p class="small text-muted">
+  Входящий номер (DID) → транк → компания. Номер самого транка привязывается к
+  нему автоматически при создании транка — здесь добавляйте только
+  <b>дополнительные</b> входящие номера поверх уже существующего транка.
+</p>
+
 <form method="post" action="{{ url_for('admin_bp.admin_tenant_did_add', tid=tenant.id) }}" class="row g-3 mb-3">
   <div class="col-md-4">
-    <label class="form-label" for="did">Городской номер</label>
+    <label class="form-label" for="did">Дополнительный входящий номер (DID)</label>
     <input class="form-control" id="did" name="did" required placeholder="+74951234567">
+    <div class="form-text">Не номер самого транка — тот уже привязан к нему.</div>
   </div>
   <div class="col-md-4">
     <label class="form-label" for="trunk_endpoint">Транк</label>
     <select class="form-select" id="trunk_endpoint" name="trunk_endpoint" required>
       <option value="">— выберите транк —</option>
-      {% for ep, name in trunks %}
-        <option value="{{ ep }}">{{ ep }}{% if name %} — {{ name }}{% endif %}</option>
+      {% for ep, name, num in trunks %}
+        <option value="{{ ep }}" data-num="{{ num or '' }}">{{ ep }}{% if name %} — {{ name }}{% endif %}{% if num %} (номер {{ num }}){% endif %}</option>
       {% endfor %}
     </select>
+    <div class="form-text" id="trunk-own-num"></div>
   </div>
   <div class="col-md-2 d-flex align-items-end">
-    <button type="submit" class="btn btn-success">Закрепить</button>
+    <button type="submit" class="btn btn-primary">Закрепить</button>
   </div>
 </form>
 
-<table class="table table-sm"><thead><tr><th>did</th><th>trunk_endpoint</th><th></th></tr></thead>
+<div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>did</th><th>trunk_endpoint</th><th></th></tr></thead>
 <tbody>
 {% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td class="text-end">
   <form method="post" style="display:inline" action="{{ url_for('admin_bp.admin_tenant_did_delete', tid=tenant.id) }}" onsubmit="return confirm('Удалить DID {{ r[0] }}?');">
@@ -30,6 +38,21 @@
     <button class="btn btn-sm btn-outline-danger">Удалить</button>
   </form>
 </td></tr>
-{% endfor %}</tbody></table>
-<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% endfor %}</tbody></table></div>
+<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}" class="btn btn-outline-secondary btn-sm">← к компании</a></p>
+
+<script>
+(function(){
+  var sel = document.getElementById('trunk_endpoint');
+  var out = document.getElementById('trunk-own-num');
+  if (!sel || !out) return;
+  function show(){
+    var o = sel.options[sel.selectedIndex];
+    var n = o ? o.getAttribute('data-num') : '';
+    out.textContent = n ? ('Этот транк уже принимает номер ' + n + ' — его здесь вводить не нужно.') : '';
+  }
+  sel.addEventListener('change', show);
+  show();
+})();
+</script>
 {% endblock %}

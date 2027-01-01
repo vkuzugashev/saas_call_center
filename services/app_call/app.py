@@ -33,6 +33,21 @@ CLIENT_INFO_URL = os.environ.get('CLIENT_INFO_URL', "")
 RABBIT_EVENTS_EXCHANGE = os.environ.get('RABBIT_EVENTS_EXCHANGE', 'events')
 RABBIT_APP_CALL_EVENTS_QUEUE = os.environ.get('RABBIT_APP_CALL_EVENTS_QUEUE', 'events')
 RABBIT_CALLS_QUEUE = os.environ.get('RABBIT_CALLS_QUEUE', 'calls')
+# Шардированный direct exchange: издатель (app_ami/bench) сам считает
+# md5(uniqueid) % N и публикует в очередь app_call-<шард>. Все события одного
+# звонка — в одну очередь с ОДНИМ консумером и prefetch=1: порядок событий
+# звонка гарантирован детерминированно, без плагина consistent-hash.
+# ВАЖНО: APP_CALL_SHARDS должно совпадать с числом реплик app_call (compose
+# APP_CALL_REPLICAS); менять N на лету нельзя — звонки переедут между
+# очередями и порядок внутри них сломается.
+RABBIT_EVENTS_DIRECT_EXCHANGE = os.environ.get(
+    'RABBIT_EVENTS_DIRECT_EXCHANGE', 'events_direct')
+APP_CALL_SHARDS = int(os.environ.get('APP_CALL_SHARDS', '3'))
+# Сколько событий consumer может забрать вперёд, пока обрабатывает текущее.
+APP_CALL_PREFETCH = int(os.environ.get('APP_CALL_PREFETCH', '1'))
+# Захваченный шард (заполняется в run() через _claim_shard, продлевается
+# heartbeat-ом).
+_shard = {'i': None}
 
 # Heartbeat состояния (ТЗ п.4): сервис сам пишет своё состояние в Redis,
 # консоль читает. app_pm удалён.
@@ -217,7 +232,17 @@ def hangup(key, end):
     if call is None:
         # Нормально для второго Hangup той же цепочки (ключ снят после
         # публикации) и для канала, по которому события не заводили запись.
+        # Порядок событий одного звонка гарантирован x-consistent-hash
+        # обменником (routing key = uniqueid): «пустой» Hangup вперёд
+        # DialBegin больше невозможен.
         logger.info(f'HangUp: записи по ключу {key} нет — дубль ноги или уже опубликовано')
+        return
+    if not call.get('caller'):
+        # app_db всё равно отклонит строку (caller NOT NULL), а каждая
+        # отклонённая строка — это 3 ретрая в app_db и затор очереди calls
+        # позади хороших строк. Дубли-«ноги» без DialBegin публикуем молча.
+        logger.warning(f'HangUp: у звонка {key} нет caller — не публикуем')
+        redis_delete(key)
         return
     answered = call.get('call_status') == 'ANSWER'
     if answered:
@@ -371,6 +396,13 @@ def _heartbeat_loop():
     но канал в Asterisk может лежать — консоль должна это показывать.
     """
     import threading
+    # Продление захваченного шарда: упавшая реплика перестаёт продлевать,
+    # и через TTL её шард займёт перезапустившаяся (см. _claim_shard).
+    if _shard['i'] is not None:
+        try:
+            get_redis_client().expire(f'scc:app_call:shard:{_shard["i"]}', 60)
+        except Exception:
+            pass
     while True:
         # Ключ 'status' обязателен. app/pages/health.py собирает общий статус из
         # services[...]['status']; heartbeat без этого ключа бросал KeyError и
@@ -394,18 +426,43 @@ def _heartbeat_loop():
         time.sleep(HEALTH_INTERVAL)
 
 
+def _claim_shard():
+    """Реплика занимает свободный шард app_call-<i> через Redis SET NX.
+
+    Очередь на шард должна иметь ровно ОДНОГО консумера: два консумера на
+    одной очереди рвут порядок событий звонка. Захват атомарен (SET NX),
+    TTL 60 c продлевается heartbeat-ом: упавшая реплика освобождает шард
+    не позже чем через минуту, и его займёт перезапустившаяся.
+    """
+    r = get_redis_client()
+    me = os.environ.get('HOSTNAME', 'solo')
+    while True:
+        for i in range(APP_CALL_SHARDS):
+            key = f'scc:app_call:shard:{i}'
+            if r.set(key, me, nx=True, ex=60):
+                logger.info(f'Захвачен шард {i} (очередь app_call-{i})')
+                return i
+        logger.info('Все шарды заняты — жду освобождения')
+        time.sleep(1)
+
+
 def run():
     import threading
+    _shard['i'] = _claim_shard()
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
 
     with pika.BlockingConnection(
             pika.ConnectionParameters(host=RABBIT_HOST, port=RABBIT_PORT)) as connection:
         channel = connection.channel()
-        channel.exchange_declare(exchange=RABBIT_EVENTS_EXCHANGE, exchange_type='fanout')
-        result = channel.queue_declare(queue=RABBIT_APP_CALL_EVENTS_QUEUE, exclusive=True)
-        queue_name = result.method.queue
-        channel.queue_bind(exchange=RABBIT_EVENTS_EXCHANGE, queue=queue_name)
-        channel.basic_qos(prefetch_count=1)
+        channel.exchange_declare(exchange=RABBIT_EVENTS_DIRECT_EXCHANGE,
+                                 exchange_type='direct')
+        queue_name = f'{RABBIT_APP_CALL_EVENTS_QUEUE}-{_shard["i"]}'
+        channel.queue_declare(queue=queue_name, exclusive=False)
+        channel.queue_bind(exchange=RABBIT_EVENTS_DIRECT_EXCHANGE,
+                           queue=queue_name, routing_key=queue_name)
+        # prefetch=1 и ровно один консумер на очередь: события одного звонка
+        # обрабатываются строго по порядку поступления.
+        channel.basic_qos(prefetch_count=APP_CALL_PREFETCH)
         channel.basic_consume(queue=queue_name, auto_ack=False,
                               on_message_callback=callback)
         logger.info('[*] Waiting for messages. To exit press CTRL+C')

@@ -1,17 +1,21 @@
 
 from flask import Blueprint, current_app, flash, redirect, render_template, request, url_for
+import json
 from flask_login import current_user, login_required
+from sqlalchemy import text
 
 settings_bp = Blueprint('settings_bp', __name__, template_folder='../templates/settings')
 
-from models.model import Tenant, TenantWebhook, get_db
+from models.model import Tenant, TenantWebhook, CrmDef, TenantCrm, get_db
 from pages.api import JWT_SECRET, issue_api_token
-from pages.auth import admin_required
+from pages.auth import admin_required, effective_tenant_id
 from pages.health import build_status
 
 
 def tenant_id():
-    return getattr(current_user, 'tenant_id', None)
+    """Компания текущего запроса (для консоли и зеркала панели: ?tid= / path
+    <tid> / current_user.tenant_id). None — платформенный админ без scope."""
+    return effective_tenant_id()
 
 
 def _snapshot(session, tid):
@@ -149,3 +153,114 @@ def save_webhook():
           'app_new_call держит настройку в кэше 30 секунд.'
           if url else 'Webhook выключен: ни одного POST не уйдёт.', 'success')
     return redirect(url_for('settings_bp.settings'))
+
+
+@settings_bp.route('/settings/crm', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def settings_crm():
+    """Выбор CRM компании (из каталога площадки) + переменные выбранной CRM.
+
+    Каталог (crm_defs) правит platform_admin централизовано — компания только
+    выбирает crm_type из списка и заполняет СВОИ переменные (whitelist: только
+    переменные выбранной CRM из каталога; чужие поля из формы игнорируются).
+    crm_type='' — выключено (строка tenant_crm удаляется). Для bitrix24
+    compose_url собирает https://{domain}/rest/{user_id}/{webhook_code}/ в
+    tenant_webhook.url — существующий dispatch (app_new_call) работает сразу;
+    OAuth-поток amoCRM и реальная отправка — вне скоупа (конфиг)."""
+    tid = tenant_id()
+    if not tid:
+        # Платформенный админ без scope: «CRM-каталог» — страница управления
+        # каталогом CRM (тот же контент, что /crm); адрес остаётся /settings/crm.
+        from pages.admin import admin_crm
+        return admin_crm()
+
+    catalog = []
+    tenant_crm_type = ''
+    tenant_cfg = {}
+
+    def _parse_vars(v):
+        if isinstance(v, str):
+            try:
+                return json.loads(v)
+            except Exception:
+                return []
+        return v or []
+
+    with get_db() as session:
+        catalog = session.execute(
+            text('SELECT crm_type, label, variables FROM crm_defs ORDER BY id')).fetchall()
+        catalog = [(r[0], r[1], _parse_vars(r[2])) for r in catalog]
+        row = session.execute(
+            text('SELECT crm_type, cfg FROM tenant_crm WHERE tenant_id = :tid'),
+            {'tid': tid}).fetchone()
+        if row:
+            tenant_crm_type = row[0] or ''
+            cfg_val = row[1]
+            if isinstance(cfg_val, str):
+                try:
+                    tenant_cfg = json.loads(cfg_val)
+                except Exception:
+                    tenant_cfg = {}
+            elif isinstance(cfg_val, dict):
+                tenant_cfg = cfg_val
+
+    if request.method == 'POST':
+        crm_type = (request.form.get('crm_type') or '').strip()
+        compose_url = int(bool(request.form.get('compose_url')))
+        defs = {r[0]: r[2] for r in catalog if r[2]}
+        allowed = {v['name'] for v in (defs.get(crm_type) or []) if isinstance(v, dict)}
+        # смена CRM → cfg строится с нуля (старые переменные другой CRM не тянутся);
+        # тот же crm_type → наследуем cfg, чтобы пустая отправка секрета не стирала значение
+        cfg = dict(tenant_cfg) if crm_type == tenant_crm_type else {}
+        for name in allowed:
+            val = request.form.get(name)
+            if val is None:
+                continue
+            val = val.strip()[:500]
+            # пустое значение секрета оставляет текущее (не стирает случайно)
+            if val == '' and name in cfg and cfg[name]:
+                def _v_is_secret():
+                    for v in defs.get(crm_type) or []:
+                        if v.get('name') == name and v.get('secret'):
+                            return True
+                    return False
+                if _v_is_secret():
+                    continue
+                cfg[name] = ''
+            else:
+                cfg[name] = val
+        if crm_type and crm_type not in defs:
+            flash('Неизвестная CRM.', 'danger')
+            return redirect(request.url)
+        with get_db() as session:
+            if not crm_type:
+                session.execute(text('DELETE FROM tenant_crm WHERE tenant_id = :tid'), {'tid': tid})
+                flash('CRM выключена.', 'success')
+            else:
+                session.execute(
+                    text('INSERT INTO tenant_crm (tenant_id, crm_type, cfg) VALUES (:tid, :ct, :cfg) '
+                         'ON DUPLICATE KEY UPDATE crm_type = VALUES(crm_type), cfg = VALUES(cfg)'),
+                    {'tid': tid, 'ct': crm_type, 'cfg': json.dumps(cfg, ensure_ascii=False)})
+                if crm_type == 'bitrix24' and compose_url and cfg.get('domain') \
+                        and cfg.get('user_id') and cfg.get('webhook_code'):
+                    url = f"https://{cfg['domain'].strip()}/rest/{cfg['user_id'].strip()}/{cfg['webhook_code'].strip()}/"
+                    hook = session.execute(
+                        text('SELECT tenant_id FROM tenant_webhook WHERE tenant_id = :tid'),
+                        {'tid': tid}).fetchone()
+                    if hook:
+                        session.execute(
+                            text('UPDATE tenant_webhook SET url = :u WHERE tenant_id = :tid'),
+                            {'u': url[:500], 'tid': tid})
+                    else:
+                        session.execute(
+                            text('INSERT INTO tenant_webhook (tenant_id, url) VALUES (:tid, :u)'),
+                            {'tid': tid, 'u': url[:500]})
+                    flash('CRM сохранена; webhook URL собран из переменных.', 'success')
+                else:
+                    flash('Настройки CRM сохранены.', 'success')
+            session.commit()
+        return redirect(request.url)
+
+    return render_template('settings/crm.html', catalog=catalog, crm_type=tenant_crm_type,
+                           cfg=tenant_cfg, is_admin=bool(getattr(current_user, 'is_admin', 0)))

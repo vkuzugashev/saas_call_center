@@ -6,8 +6,7 @@
 {% set type_names = {'lead': 'Лид', 'contact': 'Контакт', 'counterparty': 'Контрагент'} %}
 
 {% block content %}
-<h1>Контакты</h1>
-{% if tid_scope and platform_admin %}<p class="mb-2"><a href="{{ url_for('admin_bp.admin_tenant_contacts', tid=tid_scope) }}" class="btn btn-outline-secondary btn-sm">← к панели компании (контакты)</a></p>{% endif %}
+<h2>Контакты</h2>
 <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
    <!-- Фильтр: поиск + тип. Оба уходят на бэкенд, а не добираются в JS:
         человек, который видит список, не должен видеть чужие строки. -->
@@ -35,14 +34,14 @@
          {% endfor %}
       </select>
       <span id="callout-status" class="small"></span>
-      <a href="{{ panel_for('contacts_bp.upload_contacts') }}" class="btn btn-outline-primary">Загрузить CSV</a>
-      <a href="{{ panel_for('contacts_bp.create_contact') }}" class="btn btn-success">Добавить контакт</a>
+      <a href="{{ panel_for('contacts_bp.upload_contacts') }}" class="btn btn-outline-secondary btn-sm">Загрузить CSV</a>
+      <a href="{{ panel_for('contacts_bp.create_contact') }}" class="btn btn-primary">Добавить контакт</a>
       <a href="{{ url_for('contacts_bp.download_contacts', search=search or '', contact_type=contact_type or '') }}{% if request.args.tid %}&tid={{ request.args.tid }}{% endif %}"
-         class="btn btn-primary">Выгрузить контакты (CSV)</a>
+         class="btn btn-outline-secondary btn-sm">Выгрузить контакты (CSV)</a>
    </div>
 </div>
 
-<table class="table table-striped align-middle">
+<div class="table-responsive"><table class="table table-sm table-hover align-middle">
    <thead>
        <tr>
            <th>Имя</th>
@@ -74,9 +73,9 @@
            <td class="small">{{ contact.email or '' }}</td>
            <td class="small">{{ contact.tags or '' }}</td>
            <td>
-               <button type="button" class="btn btn-success btn-sm call-btn"
+               <button type="button" class="btn btn-outline-primary btn-sm call-btn"
                        data-phone="{{ contact.phone }}" data-name="{{ contact.name }}">Позвонить</button>
-               <a href="{{ panel_for('contacts_bp.edit_contact', id=contact.id) }}" class="btn btn-primary btn-sm">Изменить</a>
+               <a href="{{ panel_for('contacts_bp.edit_contact', id=contact.id) }}" class="btn btn-outline-primary btn-sm">Изменить</a>
                <a href="{{ panel_for('contacts_bp.delete_contact', id=contact.id) }}" class="btn btn-outline-danger btn-sm">Удалить</a>
            </td>
        </tr>
@@ -85,7 +84,11 @@
            номер появится здесь сам, как лид.</td></tr>
        {% endfor %}
    </tbody>
-</table>
+</table></div>
+
+{% if tid_scope and platform_admin %}
+<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tid_scope) }}" class="btn btn-outline-secondary btn-sm">← к компании</a></p>
+{% endif %}
 {% endblock %}
 
 {% block script %}

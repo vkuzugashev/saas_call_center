@@ -1,10 +1,52 @@
 {% extends "base.html" %}
 {% block title %}{{ tenant.name }} — журнал звонков{% endblock %}
 {% block content %}
-<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — последние 50 звонков</h2>
-<table class="table table-sm"><thead><tr><th>id</th><th>caller</th><th>callee</th><th>status</th><th>call_start</th></tr></thead>
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — журнал звонков</h2>
+
+<form method="get" class="row g-2 mb-3 align-items-end">
+   <div class="col-auto">
+      <label class="form-label mb-0 small">с даты</label>
+      <input type="date" name="fromdt" value="{{ fromdt|default('') }}" class="form-control form-control-sm">
+   </div>
+   <div class="col-auto">
+      <label class="form-label mb-0 small">по дату</label>
+      <input type="date" name="todt" value="{{ todt|default('') }}" class="form-control form-control-sm">
+   </div>
+   <div class="col-auto">
+      <label class="form-label mb-0 small">номер</label>
+      <input type="text" name="number" value="{{ number|default('') }}" class="form-control form-control-sm" placeholder="caller / callee">
+   </div>
+   <div class="col-auto">
+      <button class="btn btn-primary btn-sm">Применить</button>
+      <a href="{{ url_for('admin_bp.admin_tenant_calls', tid=tenant.id) }}" class="btn btn-outline-secondary btn-sm">Сбросить</a>
+   </div>
+</form>
+
+<p class="small text-muted">Всего записей: {{ total|default(0) }}{% if pages|default(1) > 1 %} · страница {{ page|default(1) }} из {{ pages }}{% endif %}</p>
+
+<div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>№</th><th>Начало</th><th>Статус</th><th>Длительность</th><th>Кто звонил</th><th>Кому</th></tr></thead>
 <tbody>
-{% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td><td>{{ r[4] }}</td></tr>
-{% endfor %}</tbody></table>
-<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% for r in rows %}<tr><td>{{ r.id }}</td><td>{{ r.start }}</td><td>{{ r.status }}</td><td>{% if r.record %}<a href="{{ url_for('call_log_bp.get_record_file', id=r.id) }}" title="Запись разговора">{{ r.dur or '—' }}</a>{% else %}{{ r.dur }}{% endif %}</td><td>{{ r.caller }}</td><td>{{ r.callee }}</td></tr>
+{% endfor %}</tbody></table></div>
+
+{% set _page = page|default(1) %}{% set _pages = pages|default(1) %}
+{% if _pages > 1 %}
+<nav>
+   <ul class="pagination pagination-sm mb-0">
+      {% if _page > 1 %}
+      <li class="page-item"><a class="page-link" href="{{ url_for('admin_bp.admin_tenant_calls', tid=tenant.id, page=_page-1, fromdt=fromdt|default(''), todt=todt|default(''), number=number|default('')) }}">‹ Предыдущая</a></li>
+      {% endif %}
+      {% for p in range([1, _page-3]|max, [_pages, _page+3]|min + 1) %}
+      <li class="page-item {% if p == _page %}active{% endif %}">
+         <a class="page-link" href="{{ url_for('admin_bp.admin_tenant_calls', tid=tenant.id, page=p, fromdt=fromdt|default(''), todt=todt|default(''), number=number|default('')) }}">{{ p }}</a>
+      </li>
+      {% endfor %}
+      {% if _page < _pages %}
+      <li class="page-item"><a class="page-link" href="{{ url_for('admin_bp.admin_tenant_calls', tid=tenant.id, page=_page+1, fromdt=fromdt|default(''), todt=todt|default(''), number=number|default('')) }}">Следующая ›</a></li>
+      {% endif %}
+   </ul>
+</nav>
+{% endif %}
+
+<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}" class="btn btn-outline-secondary btn-sm">← к компании</a></p>
 {% endblock %}

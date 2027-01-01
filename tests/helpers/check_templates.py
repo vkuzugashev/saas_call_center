@@ -1,4 +1,4 @@
-"""Проверка синтаксиса Jinja2-шаблонов без запуска Flask.
+﻿"""Проверка синтаксиса Jinja2-шаблонов без запуска Flask.
 
 Docker-демона в этой среде нет, консоль не поднимается, поэтому ошибка в
 шаблоне ({% if %} без {% endif %}, опечатка в выражении) всплывает только на
@@ -12,7 +12,7 @@ import sys
 
 from jinja2 import Environment, FileSystemLoader, meta
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Каталог шаблонов сервиса + его же фильтры/глобалы, чтобы parse() не спотыкался
 # о незнакомые теги. url_for и прочее резолвятся на рантайме, meta.find_undeclared
@@ -46,3 +46,4 @@ for base in targets:
 
 print(f'\nшаблонов: {checked}, синтаксических ошибок: {errors}')
 sys.exit(1 if errors else 0)
+

@@ -10,6 +10,12 @@ FROM rabbitmq:4.0.7-alpine
 # --offline: не тянет зависимости с публичных реестров при сборке.
 RUN rabbitmq-plugins enable --offline rabbitmq_management
 
+# x-consistent-hash exchange: события одного звонка (routing key = uniqueid)
+# всегда попадают в одну очередь app_call — реплики app_call получают порядок
+# событий звонка, какой был в Asterisk. Без этого Hangup обогнывал DialBegin
+# и в calls улетали «пустые» звонки (caller/tenant null -> calls_dlq).
+RUN rabbitmq-plugins enable --offline rabbitmq_consistent_hash_exchange
+
 # Открытие портов
 EXPOSE 5672
 EXPOSE 15672

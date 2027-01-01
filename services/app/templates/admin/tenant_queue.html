@@ -4,7 +4,7 @@
 <h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — очередь</h2>
 
 {% if edit or new %}
-<form method="post" action="{{ url_for('admin_bp.admin_tenant_queue_new' if new else 'admin_bp.admin_tenant_queue_edit', tid=tenant.id, qname=edit.name if edit else '') }}">
+<form method="post" action="{% if new %}{{ url_for('admin_bp.admin_tenant_queue_new', tid=tenant.id) }}{% else %}{{ url_for('admin_bp.admin_tenant_queue_edit', tid=tenant.id, qname=edit.name) }}{% endif %}">
   <div class="row g-3">
     <div class="col-md-4">
       <label class="form-label" for="name">Имя очереди *</label>
@@ -87,13 +87,50 @@
     </div>
   </div>
   <button type="submit" class="btn btn-primary mt-3">{{ 'Сохранить' if edit else 'Создать' }}</button>
-  <a href="{{ url_for('admin_bp.admin_tenant_queue', tid=tenant.id) }}" class="btn btn-secondary ms-2">Отменить</a>
+  <a href="{{ url_for('admin_bp.admin_tenant_queue', tid=tenant.id) }}" class="btn btn-outline-secondary ms-2">Отменить</a>
+</form>
+{% if edit and not new %}
+<h4 class="mt-4">Члены очереди (номера)</h4>
+<p class="text-muted">Номера tenant-а, привязанные к этой очереди (interface PJSIP/&lt;exten&gt;). Asterisk читает queuemember_table realtime при звонке — reload не нужен.</p>
+{% if free_extens %}
+<form method="post" action="{{ url_for('admin_bp.admin_tenant_queue_member_add', tid=tenant.id, qname=edit.name) }}" class="row g-2 align-items-center">
+  <div class="col-auto"><label class="form-label" for="exten">Добавить номер в очередь</label></div>
+  <div class="col-auto">
+    <select class="form-select" id="exten" name="exten" required>
+      {% for e in free_extens %}<option value="{{ e[0] }}">{{ e[0] }}</option>{% endfor %}
+    </select>
+  </div>
+  <div class="col-auto"><button class="btn btn-sm btn-primary" type="submit">Добавить</button></div>
 </form>
 {% else %}
-<p><a href="{{ url_for('admin_bp.admin_tenant_queue_new', tid=tenant.id) }}" class="btn btn-success">Добавить очередь</a></p>
+<p class="text-muted">Все номера tenant-а уже в очереди или номеров нет.</p>
+{% endif %}
+{% if members %}
+<div class="table-responsive"><table class="table table-sm table-hover">
+  <thead><tr><th>Interface</th><th>Имя</th><th>paused</th><th>penalty</th><th></th></tr></thead>
+  <tbody>
+  {% for m in members %}
+    <tr>
+      <td>{{ m[1] }}</td><td>{{ m[2] or '—' }}</td><td>{{ m[3] }}</td><td>{{ m[4] or 0 }}</td>
+      <td class="text-end">
+        <form method="post" style="display:inline" action="{{ url_for('admin_bp.admin_tenant_queue_member_delete', tid=tenant.id, qname=edit.name, mid=m[0]) }}" onsubmit="return confirm('Удалить члена {{ m[1] }} из очереди?');">
+          <button class="btn btn-sm btn-outline-danger">Удалить</button>
+        </form>
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="text-muted">Членов пока нет.</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% else %}
+<p class="text-muted">Членов пока нет.</p>
 {% endif %}
 
-<table class="table table-sm mt-2">
+{% endif %}
+{% else %}
+<p><a href="{{ url_for('admin_bp.admin_tenant_queue_new', tid=tenant.id) }}" class="btn btn-primary">Добавить очередь</a></p>
+<div class="table-responsive"><table class="table table-sm table-hover mt-2">
   <thead><tr><th>Имя</th><th>Стратегия</th><th>maxlen</th><th></th></tr></thead>
   <tbody>
   {% for r in rows %}
@@ -110,6 +147,7 @@
     <tr><td colspan="4" class="text-muted">Очередей пока нет.</td></tr>
   {% endfor %}
   </tbody>
-</table>
-<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+</table></div>
+<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}" class="btn btn-outline-secondary btn-sm">← к компании</a></p>
+{% endif %}
 {% endblock %}

@@ -1,0 +1,12 @@
+import pymysql
+c = pymysql.connect(host='localhost', port=3306, user='root', password='zRSP57gJxOZoVkHTbNL4m3Cy', database='call_center', autocommit=True, connect_timeout=10)
+cur = c.cursor()
+cur.execute("SHOW TABLES LIKE 'extensions'")
+print('extensions', bool(cur.fetchone()))
+cur.execute("SHOW COLUMNS FROM call_categories LIKE 'slug'")
+print('slug', bool(cur.fetchone()))
+cur.execute("SHOW TABLES LIKE 'admin_audit'")
+print('admin_audit', bool(cur.fetchone()))
+cur.execute("SELECT COUNT(*) FROM call_categories WHERE slug='problem'")
+print('problem_rows', cur.fetchone()[0])
+c.close()

@@ -2,9 +2,38 @@
 {% block title %}{{ tenant.name }} — пользователи{% endblock %}
 {% block content %}
 <h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — пользователи</h2>
-<table class="table table-sm"><thead><tr><th>id</th><th>email</th><th>ФИО</th><th>телефон</th><th>админ</th><th></th></tr></thead>
+<p>
+   <a href="{{ panel_for('users_bp.create_user') }}" class="btn btn-primary">Добавить пользователя</a>
+   <a href="{{ panel_for('users_bp.users_upload_csv') }}" class="btn btn-info btn-sm">Загрузить CSV</a>
+   <a href="{{ panel_for('users_bp.users_export_csv') }}" class="btn btn-info btn-sm">Выгрузить CSV</a>
+</p>
+<div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>id</th><th>ФИО</th><th>отдел</th><th>логин (email)</th><th>внешний телефон</th><th>внутренний номер</th><th>админ</th><th>WebRTC</th><th></th></tr></thead>
 <tbody>
-{% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td><td>{{ r[4] }}</td><td><a href="{{ panel_for('users_bp.edit_user', id=r[0]) }}" class="btn btn-primary btn-sm">Редактировать</a> <a href="{{ panel_for('users_bp.delete_user', id=r[0]) }}" class="btn btn-danger btn-sm">Удалить</a></td></tr>
-{% endfor %}</tbody></table>
-<p><a href="{{ panel_for('users_bp.create_user') }}" class="btn btn-success">Добавить пользователя</a> <a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% for s in staff %}<tr>
+  <td>{{ s.user.id }}</td>
+  <td>{{ s.ext.fio if s.ext and s.ext.fio else s.user.fio }}</td>
+  <td>{{ s.ext.department if s.ext else '' }}</td>
+  <td>{{ s.user.username }}</td>
+  <td>{{ s.user.phone }}</td>
+  <td>{% if s.ext %}{{ s.ext.exten }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+  <td>{{ 'да' if s.user.is_admin else '' }}</td>
+  <td>{{ 'да' if s.ext and s.ext.webrtc_enabled else '' }}</td>
+  <td><a href="{{ panel_for('users_bp.edit_user', id=s.user.id) }}" class="btn btn-outline-primary btn-sm">Редактировать</a>
+      <a href="{{ panel_for('users_bp.delete_user', id=s.user.id) }}" class="btn btn-outline-danger btn-sm">Удалить</a></td>
+</tr>
+{% endfor %}
+{% for e in unlinked_exts %}<tr class="table-warning">
+  <td></td>
+  <td>{{ e.fio }}</td>
+  <td>{{ e.department }}</td>
+  <td><span class="text-muted">нет аккаунта</span></td>
+  <td></td>
+  <td>{{ e.exten }}</td>
+  <td></td>
+  <td>{{ 'да' if e.webrtc_enabled else '' }}</td>
+  <td><a href="{{ panel_for('users_bp.create_user') }}?exten={{ e.exten }}&fio={{ e.fio }}&department={{ e.department }}" class="btn btn-outline-success btn-sm">Создать аккаунт</a></td>
+</tr>
+{% endfor %}
+</tbody></table></div>
+<p><a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}" class="btn btn-outline-secondary btn-sm">← к компании</a></p>
 {% endblock %}

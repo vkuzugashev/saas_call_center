@@ -1,10 +1,71 @@
 {% extends "base.html" %}
-{% block title %}{{ tenant.name }} — транки{% endblock %}
+{% block title %}{% if tenant %}{{ tenant.name }} — провайдеры площадки{% else %}Провайдеры площадки{% endif %}{% endblock %}
 {% block content %}
-<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — транки (пароль не показываем)</h2>
-<table class="table table-sm"><thead><tr><th>провайдер</th><th>host</th><th>port</th><th>scheme</th><th>active</th></tr></thead>
+{% if tenant %}
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — провайдеры площадки</h2>
+{% else %}
+<h2>Провайдеры площадки</h2>
+{% endif %}
+
+<p class="small text-muted">
+  Справочник операторов связи площадки. Ведёт только администратор площадки — клиент выбирает
+  провайдера из готового списка в форме транка. Снятие «active» скрывает провайдера из выпадающего
+  списка транков (уже созданные транки не рвутся). Добавление строки не требует reload Asterisk —
+  identify по домену в pjsip.conf остаётся отдельной операцией площадки. Описание видно только в этом списке, на транки не влияет.
+</p>
+
+{% if edit_row %}
+<form method="post" action="{{ url_for('admin_bp.admin_settings_providers_update', pid=edit_row[0]) if scope=='global' else url_for('admin_bp.admin_tenant_trunks_providers_update', tid=tenant.id, pid=edit_row[0]) }}" class="row g-3 mb-3">
+  <div class="col-md-3"><label class="form-label" for="name">Имя</label><input class="form-control" id="name" name="name" required value="{{ edit_row[1] }}"></div>
+  <div class="col-md-3"><label class="form-label" for="host">Host</label><input class="form-control" id="host" name="host" required value="{{ edit_row[2] }}"></div>
+  <div class="col-md-2"><label class="form-label" for="port">Port</label><input class="form-control" id="port" name="port" required value="{{ edit_row[3] }}"></div>
+  <div class="col-md-2">
+    <label class="form-label" for="scheme">Scheme</label>
+    <select class="form-select" id="scheme" name="scheme" required>
+      <option value="sip" {% if edit_row[4]=='sip' %}selected{% endif %}>sip</option>
+      <option value="sips" {% if edit_row[4]=='sips' %}selected{% endif %}>sips</option>
+    </select>
+  </div>
+  <div class="col-md-2"><label class="form-label" for="allow">Allow</label><input class="form-control" id="allow" name="allow" required value="{{ edit_row[5] }}"></div>
+  <div class="col-md-3"><label class="form-label" for="description">Описание</label><input class="form-control" id="description" name="description" value="{{ edit_row[6] or '' }}"></div>
+  <div class="col-md-12">
+    <div class="form-check form-check-inline"><input class="form-check-input" type="checkbox" id="active" name="active" {% if edit_row[7] %}checked{% endif %}><label class="form-check-label" for="active">active</label></div>
+    <button type="submit" class="btn btn-primary">Сохранить</button>
+    <a href="{{ url_for('admin_bp.admin_settings_providers') if scope=='global' else url_for('admin_bp.admin_tenant_trunks_providers', tid=tenant.id) }}" class="btn btn-outline-secondary ms-2">Отменить</a>
+  </div>
+</form>
+{% else %}
+<form method="post" action="{{ url_for('admin_bp.admin_settings_providers_add') if scope=='global' else url_for('admin_bp.admin_tenant_trunks_providers_add', tid=tenant.id) }}" class="row g-3 mb-3">
+  <div class="col-md-3"><label class="form-label" for="name">Имя</label><input class="form-control" id="name" name="name" required placeholder="Mango Office"></div>
+  <div class="col-md-3"><label class="form-label" for="host">Host</label><input class="form-control" id="host" name="host" required placeholder="sip.mango-office.ru"></div>
+  <div class="col-md-2"><label class="form-label" for="port">Port</label><input class="form-control" id="port" name="port" value="5060"></div>
+  <div class="col-md-2">
+    <label class="form-label" for="scheme">Scheme</label>
+    <select class="form-select" id="scheme" name="scheme" required>
+      <option value="sip" selected>sip</option>
+      <option value="sips">sips</option>
+    </select>
+  </div>
+  <div class="col-md-2"><label class="form-label" for="allow">Allow</label><input class="form-control" id="allow" name="allow" value="alaw,ulaw"></div>
+  <div class="col-md-3"><label class="form-label" for="description">Описание</label><input class="form-control" id="description" name="description" placeholder="необязательно"></div>
+  <div class="col-md-12">
+    <div class="form-check form-check-inline"><input class="form-check-input" type="checkbox" id="active" name="active" checked><label class="form-check-label" for="active">active</label></div>
+    <button type="submit" class="btn btn-primary">Добавить провайдера</button>
+  </div>
+</form>
+{% endif %}
+
+<div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>id</th><th>провайдер</th><th>host</th><th>port</th><th>scheme</th><th>allow</th><th>описание</th><th>active</th><th></th></tr></thead>
 <tbody>
-{% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td><td>{{ r[4] }}</td></tr>
-{% endfor %}</tbody></table>
-<p><a href="{{ url_for('admin_bp.admin_tenant_trunks', tid=tenant.id) }}" class="btn btn-info">Управление транками</a> <a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}">← к компании</a></p>
+{% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td><td>{{ r[4] }}</td><td>{{ r[5] }}</td><td>{{ r[6] or '' }}</td><td>{{ r[7] }}</td><td class="text-end">
+  <a href="{{ url_for('admin_bp.admin_settings_providers_edit', pid=r[0]) if scope=='global' else url_for('admin_bp.admin_tenant_trunks_providers_edit', tid=tenant.id, pid=r[0]) }}" class="btn btn-sm btn-outline-primary">Изменить</a>
+  <form method="post" style="display:inline" action="{{ url_for('admin_bp.admin_settings_providers_delete', pid=r[0]) if scope=='global' else url_for('admin_bp.admin_tenant_trunks_providers_delete', tid=tenant.id, pid=r[0]) }}" onsubmit="return confirm('Удалить провайдера {{ r[1] }}?');">
+    <button class="btn btn-sm btn-outline-danger">Удалить</button>
+  </form>
+</td></tr>
+{% else %}<tr><td colspan="9" class="text-muted">Провайдеров пока нет (демо-строки — в initdb).</td></tr>
+{% endfor %}</tbody></table></div>
+{% if tenant %}
+<p><a href="{{ url_for('admin_bp.admin_tenant_trunks', tid=tenant.id) }}" class="btn btn-primary btn-sm">Управление транками</a> <a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}" class="btn btn-outline-secondary btn-sm">← к компании</a></p>
+{% endif %}
 {% endblock %}

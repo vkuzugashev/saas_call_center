@@ -26,7 +26,7 @@ from flask_login import current_user, login_required
 from sqlalchemy import func
 
 from models.model import (get_db, PJSIPAor, PJSIPAuth, PJSIPEndpoint,
-                          Tenant, TenantExtension)
+                          Tenant, TenantExtension, User)
 from pages.auth import tenant_filter
 from pages.auth import admin_required, effective_tenant_id, tenant_filter, redirect_tid
 from pages.notify import maps_changed
@@ -151,6 +151,11 @@ def create_exten():
     with get_session() as session:
         departments = scoped(session.query(TenantExtension.department)
                              .distinct()).all()
+        # Аккаунты консоли компании — для селекта «Сотрудник»: номер связывается
+        # с пользователем (users.id), чтобы один человек не заводился дважды.
+        tenant_users = (session.query(User)
+                        .filter(User.tenant_id == tid)
+                        .order_by(User.fio).all() if tid else [])
 
         if request.method == 'POST':
             exten = request.form['exten'].strip()
@@ -158,16 +163,34 @@ def create_exten():
             fio = request.form.get('fio', '').strip()
             username = request.form.get('username', '').strip()
             password = request.form.get('password', '').strip()
+            user_id = request.form.get('user_id') or None
+            if user_id:
+                try:
+                    user_id = int(user_id)
+                except ValueError:
+                    user_id = None
+            # Сотрудник должен принадлежать этой же компании (scoped-валидация).
+            if user_id and tid:
+                linked = (session.query(User)
+                          .filter(User.id == user_id, User.tenant_id == tid)
+                          .first())
+                if not linked:
+                    user_id = None
+                elif not fio:
+                    # Подтягиваем ФИО из аккаунта, если поле оставили пустым.
+                    fio = linked.fio or ''
 
             if not exten.isdigit() or not (3 <= len(exten) <= 5):
                 flash('Номер — от 3 до 5 цифр.', 'danger')
                 return render_template('exten_create.html',
                                        departments=departments,
+                                       tenant_users=tenant_users,
                                        modules=current_app.config['modules'])
             if not all([username, password]):
                 flash('Логин и пароль обязательны.', 'danger')
                 return render_template('exten_create.html',
                                        departments=departments,
+                                       tenant_users=tenant_users,
                                        modules=current_app.config['modules'])
 
             used, limit = _limits(session, tid)
@@ -175,6 +198,7 @@ def create_exten():
                 flash(f'Превышен лимит номеров на тарифе ({limit}).', 'danger')
                 return render_template('exten_create.html',
                                        departments=departments,
+                                       tenant_users=tenant_users,
                                        modules=current_app.config['modules']), 403
 
             endpoint_id = f'{tid}-{exten}' if tid else exten
@@ -188,7 +212,7 @@ def create_exten():
                 row = TenantExtension(
                     tenant_id=tid, exten=exten, endpoint_id=endpoint_id,
                     username=username, password=password, callerid=exten,
-                    fio=fio, department=department,
+                    fio=fio, department=department, user_id=user_id,
                 )
                 session.add(row)
                 session.flush()
@@ -205,6 +229,7 @@ def create_exten():
 
         return render_template('exten_create.html',
                                departments=departments,
+                               tenant_users=tenant_users,
                                modules=current_app.config['modules'])
 
 
@@ -222,6 +247,9 @@ def edit_exten(exten):
 
         departments = scoped(session.query(TenantExtension.department)
                              .distinct()).all()
+        tenant_users = (session.query(User)
+                        .filter(User.tenant_id == tid)
+                        .order_by(User.fio).all() if tid else [])
 
         if request.method == 'POST':
             row.fio = request.form.get('fio', '').strip()
@@ -232,6 +260,23 @@ def edit_exten(exten):
                 row.username = username
             if password:
                 row.password = password
+            # Связь с аккаунтом консоли: «— без аккаунта —» приходит пустой
+            # строкой и снимает связь; иначе валидируем принадлежность компании.
+            new_user_id = request.form.get('user_id') or None
+            if new_user_id:
+                try:
+                    new_user_id = int(new_user_id)
+                except ValueError:
+                    new_user_id = None
+            if new_user_id and tid:
+                linked = (session.query(User)
+                          .filter(User.id == new_user_id, User.tenant_id == tid)
+                          .first())
+                if not linked:
+                    new_user_id = None
+                elif not row.fio:
+                    row.fio = linked.fio or ''
+            row.user_id = new_user_id
 
             try:
                 _mirror_asterisk(session, row.endpoint_id, row.username,
@@ -248,6 +293,7 @@ def edit_exten(exten):
 
         return render_template('exten_edit.html', ep=row,
                                departments=departments,
+                               tenant_users=tenant_users,
                                username=row.username,
                                modules=current_app.config['modules'])
 

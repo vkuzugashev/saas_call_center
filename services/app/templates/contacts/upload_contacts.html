@@ -4,7 +4,9 @@
 {% block title %}Загрузка контактов{% endblock %}
 
 {% block content %}
-<h1>Загрузка контактов</h1>
+<h2>Загрузка контактов</h2>
+
+<p><a href="{{ panel_for('contacts_bp.contacts') }}" class="btn btn-outline-secondary btn-sm">← к контактам</a></p>
 
 <form method="POST" enctype="multipart/form-data">
    {% if tid_scope %}<input type="hidden" name="tid" value="{{ tid_scope }}">{% endif %}

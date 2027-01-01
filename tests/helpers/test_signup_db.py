@@ -1,4 +1,4 @@
-"""app_signup.provision() против РЕАЛЬНОЙ MariaDB.
+﻿"""app_signup.provision() против РЕАЛЬНОЙ MariaDB.
 
 check_schema.py сверяет модели с initdb текстом, test_logic.py — чистую логику.
 Ни то ни другое не исполняет INSERT-ы. А provision() пишет в 9 таблиц, и опечатка
@@ -14,7 +14,7 @@ import importlib.util
 
 import pymysql
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 3307
 
 spec = importlib.util.spec_from_file_location(
@@ -177,4 +177,5 @@ check('откат не оставил ps_endpoints от неудачной по�
 c.close()
 print(f'\nитог: {fail}')
 sys.exit(1 if fail else 0)
+
 

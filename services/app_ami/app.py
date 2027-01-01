@@ -24,6 +24,8 @@
 """
 
 import logging
+import hashlib
+import queue
 import threading
 import time
 import os
@@ -46,6 +48,14 @@ ASTERISK_PWD = os.environ.get('ASTERISK_PWD')
 RABBIT_HOST = os.environ.get('RABBIT_HOST', 'localhost')
 RABBIT_PORT = int(os.environ.get('RABBIT_PORT', '5672'))
 RABBIT_EVENTS_EXCHANGE = os.environ.get('RABBIT_EVENTS_EXCHANGE', 'events')
+# Шардированный direct exchange для app_call: издатель сам считает
+# md5(uniqueid) % N и публикует в очередь app_call-<шард>. Детерминированно:
+# один звонок — всегда одна очередь, порядок событий сохраняется при любых
+# рестартах. APP_CALL_SHARDS должно совпадать с числом реплик app_call
+# (compose APP_CALL_REPLICAS); менять N на лету нельзя.
+RABBIT_EVENTS_DIRECT_EXCHANGE = os.environ.get(
+    'RABBIT_EVENTS_DIRECT_EXCHANGE', 'events_direct')
+APP_CALL_SHARDS = int(os.environ.get('APP_CALL_SHARDS', '3'))
 
 DB_HOST = os.environ.get('DB_HOST', 'mariadb')
 DB_PORT = int(os.environ.get('DB_PORT', '3306'))
@@ -97,13 +107,28 @@ _CHANNEL_EP = re.compile(r'^PJSIP/(?P<ep>.+?)(?:-[0-9a-f]{6,8})?$')
 # дал бы звонок, опознанный по устаревшей карте DID при свежей карте номеров.
 _maps = {'ctx': {}, 'did': {}, 'ep': {}, 'expires_at': 0.0}
 _map_lock = threading.Lock()
+# single-flight: один поток грузит карты, остальные не ждут и не дублируют
+# запрос к MariaDB (раньше pubsub-поток и ридер AMI могли грузить параллельно).
+_refreshing = False
 _counters = {'resolved': 0, 'unresolved': 0, 'refreshes': 0, 'reload': 0,
-             'ami_reconnects': 0}
+             'ami_reconnects': 0, 'published': 0, 'dropped': 0}
 _state = {'ami_connected': False, 'rabbit_connected': False, 'last_event': 0.0}
 # Владеет супервизор (_ami_supervisor); None означает «подключения нет», а не
 # «подключение есть, но мы не знаем» — именно это различие и отсутствовало,
 # пока ami_connected ставился один раз при старте и больше не менялся.
 _ami_client = None
+
+# Развязка ридера AMI и публикации в Rabbit. asterisk-ami вызывает
+# event_listener В ПОТОКЕ-РИДЕРЕ сокета: любой блокирующий вызов там
+# (basic_publish, pymysql, лог) останавливает чтение AMI, TCP-буфер Asterisk
+# для manager-сессии заполняется, и поток событий встаёт целиком — при burst
+# 200+ одновременных звонков это выглядело как «сессия жива, событий нет,
+# навсегда», лечилось только рестартом. Теперь ридер лишь кладёт событие в
+# ограниченную очередь, отдельный поток-издатель владеет pika-соединением
+# (BlockingConnection не thread-safe: публиковать из чужого потока — deadlock).
+# При переполнении очереди теряем ХВОСТ burst'а со счётчиком, а не весь поток.
+EVENT_QUEUE_MAX = int(os.environ.get('AMI_EVENT_QUEUE_MAX', '10000'))
+_event_queue = queue.Queue(maxsize=EVENT_QUEUE_MAX)
 
 
 def channel_endpoint(channel):
@@ -140,10 +165,16 @@ def _load_maps():
 
 
 def _refresh(force=False):
+    global _refreshing
     now = time.time()
     with _map_lock:
         if not force and _maps['expires_at'] > now:
             return
+        if _refreshing:
+            # Кто-то уже грузит карты — используем текущий словарь, второй
+            # параллельный _load_maps (pubsub-поток + ридер) не нужен.
+            return
+        _refreshing = True
     try:
         ctx, did, ep = _load_maps()
     except Exception as exc:
@@ -153,10 +184,12 @@ def _refresh(force=False):
         # только через TTL.
         with _map_lock:
             _maps['expires_at'] = now + 5
+            _refreshing = False
         return
     with _map_lock:
         _maps['ctx'], _maps['did'], _maps['ep'] = ctx, did, ep
         _maps['expires_at'] = time.time() + MAP_TTL
+        _refreshing = False
         _counters['refreshes'] += 1
     logger.info(f'карты tenant-ов обновлены: contexts={len(ctx)} '
                 f'dids={len(did)} endpoints={len(ep)}')
@@ -217,6 +250,11 @@ def setup_rabbitmq():
         pika.ConnectionParameters(RABBIT_HOST, port=RABBIT_PORT))
     channel = connection.channel()
     channel.exchange_declare(exchange=RABBIT_EVENTS_EXCHANGE, exchange_type='fanout')
+    # Direct exchange для app_call: routing key = имя шард-очереди
+    # app_call-<md5(uniqueid) % N>. Все события одного звонка — в одну
+    # очередь с одним консумером: порядок событий звонка гарантирован.
+    channel.exchange_declare(exchange=RABBIT_EVENTS_DIRECT_EXCHANGE,
+                             exchange_type='direct')
     _state['rabbit_connected'] = True
 
 
@@ -230,19 +268,61 @@ def publish_event(event):
         # передали» именно по отсутствующему/пустому tenant_id.
         params['tenant_id'] = None
     body = json.dumps({'event': event.name, 'params': params}, default=str)
-
+    # Fanout — всем остальным слушателям (app_new_call и т.д.); direct-
+    # обменник — app_call: routing key = имя шард-очереди, вычисленное
+    # детерминированно из uniqueid. Все события одного звонка — в одну
+    # очередь с одним консумером: порядок внутри звонка гарантирован.
+    call_id = params.get('Uniqueid') or params.get('Linkedid') or ''
+    route_key = f'app_call-{int(hashlib.md5(call_id.encode()).hexdigest(), 16) % APP_CALL_SHARDS}' if call_id else ''
 
     try:
         channel.basic_publish(exchange=RABBIT_EVENTS_EXCHANGE,
                               routing_key='', body=body)
-        logger.info(f'Sent asterisk event {event.name}, '
-                    f'tenant_id={params["tenant_id"]}')
+        channel.basic_publish(exchange=RABBIT_EVENTS_DIRECT_EXCHANGE,
+                              routing_key=route_key, body=body)
+        # Короткая строка: полный дамп параметров на каждый VarSet при burst
+        # в тысячи событий за секунды сам по себе подпирает поток-издатель
+        # (синхронная запись в docker json-file лог). Полный дамп — на DEBUG.
+        logger.info(f'Sent {event.name} tenant_id={params["tenant_id"]} '
+                    f'uid={call_id}')
+        _counters['published'] += 1
     except pika.exceptions.AMQPError as exc:
         logger.error(f'Ошибка публикации в RabbitMQ: {exc}')
         _state['rabbit_connected'] = False
         setup_rabbitmq()
         channel.basic_publish(exchange=RABBIT_EVENTS_EXCHANGE,
                               routing_key='', body=body)
+        channel.basic_publish(exchange=RABBIT_EVENTS_DIRECT_EXCHANGE,
+                              routing_key=route_key, body=body)
+
+
+def _publisher_loop():
+    """Единственный владелец pika-соединения.
+
+    BlockingConnection не thread-safe: раньше basic_publish дёргали из
+    потока-ридера asterisk.ami (а соединение создавалось в главном потоке) —
+    при burst это deadlock'илось навсегда. Теперь и соединение, и все
+    публикации живут в этом потоке; обрыв Rabbit чинится здесь же.
+    """
+    global channel
+    while True:
+        try:
+            setup_rabbitmq()
+            break
+        except Exception as exc:
+            logger.error(f'RabbitMQ недоступен при старте издателя: {exc}')
+            time.sleep(3)
+    while True:
+        try:
+            event = _event_queue.get(timeout=1)
+        except queue.Empty:
+            continue
+        try:
+            publish_event(event)
+        except Exception as exc:
+            # RabbitMQ лежит — событие теряем, но поток-издатель жив,
+            # ридер AMI не блокируется, остальные события продолжают идти.
+            logger.error(f'Не удалось опубликовать {event.name}: {exc}')
 
 
 def event_listener(event, **kwargs):
@@ -256,13 +336,21 @@ def event_listener(event, **kwargs):
     if event.name == 'Reload':
         _counters['reload'] += 1
         logger.warning(f'Asterisk сделал reload (# {_counters["reload"]}) — см. ТЗ п.11.12')
-    logger.info(f'Принято событие: {event.name}, параметры: {event.keys}')
+    logger.debug(f'Принято событие: {event.name}, параметры: {event.keys}')
     try:
-        publish_event(event)
-    except Exception as exc:
-        # RabbitMQ лежит — событие теряем, но AMI-соединение ронять нельзя,
-        # иначе потеряем все остальные события до переподключения.
-        logger.error(f'Не удалось опубликовать {event.name}: {exc}')
+        # Только put в очередь: никаких блокирующих вызовов на потоке-ридере.
+        _event_queue.put_nowait(event)
+    except queue.Full:
+        # Очередь переполнена (издатель не успевает за burst): теряем самый
+        # старый элемент и кладём свежий — хвост burst'а важнее головы.
+        try:
+            _event_queue.get_nowait()
+            _event_queue.put_nowait(event)
+        except (queue.Empty, queue.Full):
+            pass
+        _counters['dropped'] += 1
+        logger.warning(f'очередь событий переполнена, событие {event.name} '
+                       f'вытеснило самое старое (dropped={_counters["dropped"]})')
 
 
 # ------------------------------------------------------------------- heartbeat
@@ -286,6 +374,12 @@ def _heartbeat_loop():
             # «соединение чинится молча» неотличимо от «никогда не падало», а
             # именно так и выглядела поломка: ami_connected=true, событий нет.
             'ami_reconnects': _counters['ami_reconnects'],
+            # Наблюдаемость издателя: растущая очередь/дропы = издатель не
+            # успевает за burst'ом, деградация видна в консоли сразу, а не
+            # постфактум по пустому журналу.
+            'events_published': _counters['published'],
+            'events_dropped': _counters['dropped'],
+            'events_queued': _event_queue.qsize(),
             'ts': time.time(),
         }
         try:
@@ -378,7 +472,8 @@ def _ami_supervisor():
 
 def run():
     logger.info('Starting ...')
-    setup_rabbitmq()
+    # Rabbit-соединение создаёт и владеет поток-издатель (_publisher_loop):
+    # BlockingConnection не thread-safe, публиковать из других потоков нельзя.
     _refresh(force=True)
 
     global _ami_client
@@ -388,6 +483,7 @@ def run():
         # /health честно покажет degraded, пока AMI не поднимется.
         logger.warning('AMI не поднялся при старте — переподключаемся в фоне')
 
+    threading.Thread(target=_publisher_loop, daemon=True).start()
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
     threading.Thread(target=_map_invalidation_loop, daemon=True).start()
     threading.Thread(target=_ami_supervisor, daemon=True).start()

@@ -221,6 +221,7 @@ class TrunkProvider(Base):
     port: Mapped[int] = mapped_column(Integer, default=5060)
     scheme: Mapped[str] = mapped_column(String(10), default='sip')
     allow: Mapped[str] = mapped_column(String(100), default='alaw,ulaw')
+    description: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     active: Mapped[int] = mapped_column(SmallInteger, default=1)
 
     def __repr__(self):
@@ -335,6 +336,36 @@ class TenantWebhook(Base):
     ev_lead: Mapped[int] = mapped_column(SmallInteger, default=1)
 
 
+class CrmDef(Base):
+    """Каталог CRM площадки (централизовано, platform_admin): какие CRM
+    доступны компаниям и какие переменные каждая требует. Одна строка на CRM,
+    crm_type уникален. variables — JSON-массив {name,label,type,secret}:
+    secret=1 маскируется на экране тенанта (значение не показывается).
+    Правит только администратор площадки — каталог один на все компании."""
+    __tablename__ = 'crm_defs'
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    crm_type: Mapped[str] = mapped_column(String(32), unique=True)
+    label: Mapped[str] = mapped_column(String(128))
+    variables: Mapped[Optional[dict]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class TenantCrm(Base):
+    """Выбор CRM компании + её переменные (одна строка на tenant). cfg — JSON
+    {var_name: value}. Нет строки (или crm_type='') — CRM выключена: dispatch
+    остаётся на tenant_webhook.url (интеграция вне скоупа). Для bitrix24
+    compose_url собирает https://{domain}/rest/{user_id}/{code}/ в
+    tenant_webhook.url — существующий dispatch (app_new_call) работает сразу."""
+    __tablename__ = 'tenant_crm'
+
+    tenant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    crm_type: Mapped[str] = mapped_column(String(32), default='')
+    cfg: Mapped[Optional[dict]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now())
+
+
 class TenantExtension(Base):
     """tenant_extensions — наш справочник номеров (ТЗ п.6.3, экран 1).
 
@@ -355,6 +386,9 @@ class TenantExtension(Base):
     is_trunk: Mapped[int] = mapped_column(SmallInteger, default=0)
     # Ссылка на справочник провайдеров площадки (только для is_trunk=1).
     provider_id: Mapped[Optional[int]] = mapped_column(Integer)
+    # Связь с аккаунтом консоли (users.id): один сотрудник = один человек.
+    # Nullable — номер без аккаунта и аккаунт без номера допустимы.
+    user_id: Mapped[Optional[int]] = mapped_column(Integer)
 
     def __repr__(self):
         return f'<TenantExtension {self.tenant_id}:{self.exten}>'

@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ tenant.name }} — транки{% endblock %}
+{% block content %}
+<h2>{{ tenant.name }} <small class="text-muted">{{ tenant.id }}</small> — транки</h2>
+<p><a href="{{ url_for('admin_bp.admin_tenant_trunks_providers', tid=tenant.id) }}" class="btn btn-primary btn-sm">Провайдеры (справочник)</a> <a href="{{ url_for('admin_bp.admin_tenant', tid=tenant.id) }}" class="btn btn-outline-secondary btn-sm">← к компании</a></p>
+<p class="small text-muted">SIP-транки компании: регистрация у оператора (host/port/scheme/allow) и привязка к провайдеру из общего справочника площадки (общий список для всех компаний ведёт администратор площадки).</p>
+<p class="small text-muted">Провайдер — справочник площадки (общий для всех компаний), его ведёт только администратор площадки. Транк ссылается на провайдера через provider_id.</p>
+
+{% endblock %}

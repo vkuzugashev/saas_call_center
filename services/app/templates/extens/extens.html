@@ -5,7 +5,7 @@
 {% block title %}SIP Абоненты (ps_endpoints){% endblock %}
 
 {% block content %}
-<h1>SIP Абоненты</h1>
+<h2>SIP Абоненты</h2>
 {% if tid_scope and platform_admin %}<p class="mb-2"><a href="{{ url_for('admin_bp.admin_tenant_exten', tid=tid_scope) }}" class="btn btn-outline-secondary btn-sm">← к панели компании (номера)</a></p>{% endif %}
 
 <div class="d-flex justify-content-between align-items-center mb-3">
@@ -24,15 +24,15 @@
         </div>
     </form>
     <div class="d-flex">
-        <a href="{{ panel_for('extens_bp.create_exten') }}" class="btn btn-success">Добавить абонента</a>
+        <a href="{{ panel_for('extens_bp.create_exten') }}" class="btn btn-primary">Добавить абонента</a>
         &nbsp;
-        <a href="{{ panel_for('extens_bp.extens_export_csv') }}" class="btn btn-info">Экспорт CSV</a>
+        <a href="{{ panel_for('extens_bp.extens_export_csv') }}" class="btn btn-outline-secondary">Экспорт CSV</a>
         &nbsp;
-        <a href="{{ panel_for('extens_bp.extens_upload_csv') }}" class="btn btn-info">Импорт CSV</a>
+        <a href="{{ panel_for('extens_bp.extens_upload_csv') }}" class="btn btn-outline-secondary">Импорт CSV</a>
     </div>
 </div>
 
-<table class="table table-striped">
+<div class="table-responsive"><table class="table table-sm table-hover">
     <thead>
         <tr>
             <th>ID (номер)</th>
@@ -50,11 +50,11 @@
             <td>{{ ep.username }}</td>
             <td>{{ ep.fio }}</td>
             <td>
-                <a href="{{ panel_for('extens_bp.edit_exten', exten=ep.exten) }}" class="btn btn-primary btn-sm">Редактировать</a>
-                <a href="{{ panel_for('extens_bp.delete_exten', exten=ep.exten) }}" class="btn btn-danger btn-sm">Удалить</a>
+                <a href="{{ panel_for('extens_bp.edit_exten', exten=ep.exten) }}" class="btn btn-outline-primary btn-sm">Редактировать</a>
+                <a href="{{ panel_for('extens_bp.delete_exten', exten=ep.exten) }}" class="btn btn-outline-danger btn-sm">Удалить</a>
             </td>
         </tr>
         {% endfor %}
     </tbody>
-</table>
+</table></div>
 {% endblock %}

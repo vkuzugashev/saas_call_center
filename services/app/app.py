@@ -18,7 +18,7 @@ from flask_login import (
 )
 from sqlalchemy import select, text
 
-from pages.settings import settings_bp
+from pages.settings import settings_bp, settings_crm
 from pages.call_categories import categories_bp
 from pages.users import users_bp, create_user, edit_user, delete_user, users_export_csv, users_upload_csv
 from pages.extens import extens_bp, create_exten, edit_exten, delete_exten, extens_export_csv, extens_upload_csv
@@ -91,8 +91,11 @@ def _platform_admin_ctx():
 def _tid_scope():
     """Сырое значение scope компании для скрытых полей/ссылок шаблонов:
     ?tid= / path <tid> панели / tenant_id привязанного админа."""
-    return (request.args.get('tid') or (request.view_args or {}).get('tid')
-            or getattr(current_user, 'tenant_id', None) or None)
+    try:
+        return (request.args.get('tid') or (request.view_args or {}).get('tid')
+                or getattr(current_user, 'tenant_id', None) or None)
+    except AttributeError:
+        return getattr(current_user, 'tenant_id', None) or None
 
 
 # Консольный endpoint -> endpoint зеркального маршрута панели
@@ -108,6 +111,8 @@ PANEL_ENDPOINTS = {
     'users_bp.edit_user': 'admin_tenant_users_edit',
     'users_bp.delete_user': 'admin_tenant_users_delete',
     'users_bp.show_users': 'admin_bp.admin_tenant_users',
+    'settings_bp.settings_crm': 'admin_tenant_crm',
+    'settings_bp.settings': 'admin_bp.admin_tenant',
     'users_bp.users_upload_csv': 'admin_tenant_users_upload_csv',
     'users_bp.users_export_csv': 'admin_tenant_users_export_csv',
     'contacts_bp.contacts': 'admin_bp.admin_tenant_contacts',
@@ -127,14 +132,22 @@ def _panel_for(endpoint, **kw):
     """URL консольного действия: если запрос идёт по пути панели
     (/admin/tenant/<tid>/... — view_args.tid), возвращает зеркальный
     путь панели с tid в ПУТИ; иначе обычный консольный URL (+ ?tid=
-    если scope пришёл query-параметром). Адреса не меняют текущий тенант."""
-    tid = (request.view_args or {}).get('tid') or request.args.get('tid')
+    если scope пришёл query-параметром). Адреса не меняют текущий тенант.
+    Устойчив к неполным request-заглушкам (smoke-рендер шаблонов)."""
+    try:
+        panel_tid = (request.view_args or {}).get('tid')
+    except AttributeError:
+        panel_tid = None
+    try:
+        scope_tid = panel_tid or request.args.get('tid')
+    except AttributeError:
+        scope_tid = panel_tid
     panel = PANEL_ENDPOINTS.get(endpoint)
-    if tid and panel:
-        return url_for(panel, tid=tid, **kw)
+    if panel_tid and panel:
+        return url_for(panel, tid=panel_tid, **kw)
     url = url_for(endpoint, **kw)
-    if tid and 'tid=' not in url:
-        url += ('&' if '?' in url else '?') + 'tid=' + tid
+    if scope_tid and 'tid=' not in url:
+        url += ('&' if '?' in url else '?') + 'tid=' + scope_tid
     return url
 
 
@@ -368,6 +381,8 @@ def _panel_rules():
        methods=['POST'], endpoint='admin_tenant_trunks_delete')
     _r('/tenant/<tid>/trunks/edit/<endpoint_id>', view_func=_tid_shim(edit_trunk),
        methods=['GET', 'POST'], endpoint='admin_tenant_trunks_edit')
+    _r('/tenant/<tid>/crm', view_func=_tid_shim(settings_crm),
+       methods=['GET', 'POST'], endpoint='admin_tenant_crm')
 
 
 _panel_rules()

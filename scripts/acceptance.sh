@@ -7,8 +7,8 @@ exec < /dev/null 2>/dev/null || true
 # Запуск:  bash scripts/acceptance.sh
 # Нужно:  поднятый стек (make up) и доступ к HTTP консоли.
 #
-# Пункты 13-19 и 21 делегированы scripts/accept_api.py, scripts/accept_webhook.py
-# и scripts/accept_callout.py: у проверки «ручка отвечает 401 до SQL» не должно
+# Пункты 13-19 и 21 делегированы tests/helpers/accept_api.py, tests/helpers/accept_webhook.py
+# и tests/helpers/accept_callout.py: у проверки «ручка отвечает 401 до SQL» не должно
 # быть двух реализаций, расходящихся при первом же изменении.
 #
 # Проверяется SQL-запросами, HTTP и CLI Asterisk, а не «на глазком»: пункты 1, 2,
@@ -169,7 +169,7 @@ echo "$ep" | grep -Eq '^[[:space:]]*direct_media[[:space:]]*:[[:space:]]*(no|fal
 
 # Пункт 3 годами был MANUAL, потому что считалось, что нужен браузер. Браузер не
 # нужен: нужен клиент, делающий TLS -> WebSocket upgrade -> REGISTER (RFC 7118).
-# Это проверят scripts/accept_webphone.py, и проверка обязана быть именно живой:
+# Это проверят tests/helpers/accept_webphone.py, и проверка обязана быть именно живой:
 # «страница /webphone открывается» не доказывает ничего, а REGISTER с кодом 200
 # без Contact доказывает обратное — авторизация есть, контакта нет.
 #
@@ -183,7 +183,7 @@ else
   # UA держится зарегистрированным 30 с (--hold) и отвечает на qualify-OPTIONS,
   # иначе контакт снимается Asterisk-ом сразу после выхода процесса и
   # независимая проверка «контакт виден в pjsip» ловила бы гонку, а не поломку.
-  "$PY" -u scripts/accept_webphone.py --tenant "$T1" --exten 2001 --password "$sip_pwd" \
+  "$PY" -u tests/helpers/accept_webphone.py --tenant "$T1" --exten 2001 --password "$sip_pwd" \
      --insecure --hold 30 > /tmp/acc_wss.log 2>&1 &
   wss_pid=$!
   # ждём строку OK REGISTER (или FAIL) не более 25 с
@@ -279,7 +279,9 @@ fi
 rs=$(docker inspect -f '{{.RestartCount}}' scc-app_rcv_trns 2>/dev/null || echo '?')
 [ "$rs" = "0" ] && ok "app_rcv_trns: 0 рестартов" \
                 || bad "app_rcv_trns перезапускался ($rs) — воркер падает на данных"
-rs2=$(docker inspect -f '{{.RestartCount}}' scc-app_db 2>/dev/null || echo '?')
+rs2=$(docker ps --filter name=scc-app_db --format "{{.Names}}" | while read c; do
+    docker inspect -f "{{.RestartCount}}" "$c" 2>/dev/null || echo "?"
+done | sort -n | head -1)
 [ "$rs2" = "0" ] && ok "app_db: 0 рестартов" || bad "app_db перезапускался ($rs2)"
 rs3=$(docker inspect -f '{{.RestartCount}}' scc-app_summary 2>/dev/null || echo '?')
 [ "$rs3" = "0" ] && ok "app_summary: 0 рестартов" \
@@ -480,12 +482,12 @@ fi
 
 # ---------------------------------------------------------------------------
 head_ "13-18. JWT-API, токен, CSV и экраны консоли (ТЗ п.20, п.9.5, п.6.1)"
-# Сами проверки живут в scripts/accept_api.py. Переписывать их здесь на bash
+# Сами проверки живут в tests/helpers/accept_api.py. Переписывать их здесь на bash
 # означало бы иметь две версии одного теста, которые расходятся при первом же
 # изменении, — ровно тот класс ложной зелёности, из-за которого /calls/log и
 # /report годами отвечали 500, а приёмка была красной... нет, ЗЕЛЁНОЙ.
 if command -v "$PY" >/dev/null 2>&1; then
-  if "$PY" scripts/accept_api.py; then
+  if "$PY" tests/helpers/accept_api.py; then
     ok "JWT-API: 401 до SQL, 10 000 < 30 сек, UPSERT, CSV, изоляция, ротация"
   else
     bad "accept_api.py провалился — см. вывод выше"
@@ -498,7 +500,7 @@ fi
 # ---------------------------------------------------------------------------
 head_ "19. Webhook: настройка в консоли и права (ТЗ п.9.4)"
 if command -v "$PY" >/dev/null 2>&1; then
-  if "$PY" scripts/accept_webhook.py; then
+  if "$PY" tests/helpers/accept_webhook.py; then
     ok "webhook: URL и галочки сохраняются, невалидная схема и аноним отклонены"
   else
     bad "accept_webhook.py провалился — см. вывод выше"
@@ -545,7 +547,7 @@ head_ "21. Click-to-call: права на номер и недоступност
 # Сам факт дозвона без зарегистрированного UA не проверяем — скрипт ставит это
 # в warn и пишет «не проверено», а не рисует зелёное.
 if command -v "$PY" >/dev/null 2>&1; then
-  if "$PY" scripts/accept_callout.py; then
+  if "$PY" tests/helpers/accept_callout.py; then
     ok "click-to-call: чужой номер 403, мусор 400, аноним 302, порт не опубликован"
   else
     bad "accept_callout.py провалился — см. вывод выше"
@@ -593,7 +595,7 @@ fi
 
 head_ "15. app_summary: 100 готовых транскрибаций -> 100 summary (ТЗ п.7)"
 if command -v "$PY" >/dev/null 2>&1 && docker exec scc-app_summary python -c "import ast; ast.parse(open('/app/app.py').read())" >/dev/null 2>&1; then
-  "$PY" var/seed_100_transcriptions.py >/dev/null 2>&1
+  "$PY" tests/helpers/data/seed_100_transcriptions.py >/dev/null 2>&1
   docker exec scc-app_summary sh -c 'SUMMARY_STUB=1 python /app/app.py --once' >/dev/null 2>&1
   SUM_N=$(q "SELECT COUNT(*) FROM call_transcriptions WHERE summary IS NOT NULL" 2>/dev/null)
   if [ "${SUM_N:-0}" -ge 100 ]; then
@@ -607,9 +609,9 @@ fi
 
 head_ "16. журнал 150k строк: запрос по tenant < 200 мс (ТЗ п.8)"
 if command -v "$PY" >/dev/null 2>&1; then
-  "$PY" var/seed_150k_calls.py > var/seed_150k_out.txt 2>&1
+  "$PY" tests/helpers/data/seed_150k_calls.py > var/seed_150k_out.txt 2>&1
   BENCH=$(q "SELECT COUNT(*) FROM calls WHERE tenant_id='bench-150k'" 2>/dev/null)
-  MS_RAW=$("$PY" var/check_calls_150k.py 2>/dev/null | tr -d '\r' | grep -oE 'calls_150k_ms *[0-9.]+' | head -1 | grep -oE '[0-9.]+$')
+  MS_RAW=$("$PY" tests/helpers/check_calls_150k.py 2>/dev/null | tr -d '\r' | grep -oE 'calls_150k_ms *[0-9.]+' | head -1 | grep -oE '[0-9.]+$')
   MS=${MS_RAW%.*}
   MS=${MS:-0}
   if [ "${BENCH:-0}" -ge 100000 ] && [ "${MS:-0}" -lt 200 ]; then
@@ -623,7 +625,7 @@ fi
 
 head_ "17. авто-лид: неизвестный номер -> INSERT lead source=auto (ТЗ п.9.1)"
 if command -v "$PY" >/dev/null 2>&1; then
-  "$PY" var/auto_lead_test.py > var/auto_lead_out.txt 2>&1
+  "$PY" tests/helpers/auto_lead_test.py > var/auto_lead_out.txt 2>&1
   LEAD=$(grep -oE 'unknown_lead_row.*lead.*auto' var/auto_lead_out.txt)
   KNOWN=$(grep -oE 'known_rows 1' var/auto_lead_out.txt)
   if [ -n "$LEAD" ] && [ -n "$KNOWN" ]; then
@@ -638,10 +640,10 @@ fi
 head_ "18. webhook: 4 DialBegin -> 4 POST 2xx в capture-sink, пустой URL -> 0 (ТЗ п.19)"
 if command -v "$PY" >/dev/null 2>&1; then
   pkill -f webhook_sink.py 2>/dev/null || true; sleep 1
-nohup "$PY" var/webhook_sink.py > var/sink_out.txt 2>&1 &
+nohup "$PY" tests/helpers/ami/webhook_sink.py > var/sink_out.txt 2>&1 &
   SINK_PID=$!
   sleep 2
-  "$PY" var/webhook_4post_test.py > var/webhook_4post_out.txt 2>&1
+  "$PY" tests/helpers/webhook_4post_test.py > var/webhook_4post_out.txt 2>&1
   SINK_N=$(curl -s http://172.17.0.1:9999/count)
   kill "$SINK_PID" 2>/dev/null
   POST200=$(docker logs scc-app_new_call 2>&1 | grep -c 'webhook call_start tenant=.*-> 200' || true)
@@ -666,7 +668,7 @@ if [ "${NV:-0}" -ge 1 ] && [ "${NCN:-0}" = "0" ]; then ok "nav «Площадк�
 
 head_ "22. suspend tenant -> выборка воркера 0 (задача 3 п.22)"
 docker stop scc-app_summary >/dev/null 2>&1 || true
-"$PY" var/seed_100_transcriptions.py > var/seed_100_out.txt 2>&1
+"$PY" tests/helpers/data/seed_100_transcriptions.py > var/seed_100_out.txt 2>&1
 PT=$(grep 'pro_tenant' var/seed_100_out.txt | awk '{print $2}')
 PT=${PT:-$(q "SELECT id FROM tenants WHERE plan='pro' ORDER BY id DESC LIMIT 1" 2>/dev/null)}
 printf "SELECT COUNT(ct.call_id) AS sel FROM tenants t JOIN calls c ON c.tenant_id=t.id JOIN call_transcriptions ct ON ct.call_id=c.id AND ct.tenant_id=t.id WHERE t.id='%s' AND t.plan='pro' AND t.status <> 'suspended' AND c.record_file IS NOT NULL AND c.transcription_id IS NULL AND ct.text IS NOT NULL AND ct.summary IS NULL AND ct.attempts<5;\n" "$PT" > var/sel_tenant.sql
@@ -766,4 +768,5 @@ echo "=========================================="
 echo "  пройдено: $PASS   провалено: $FAIL"
 echo "=========================================="
 [ "$FAIL" -eq 0 ]
+
 

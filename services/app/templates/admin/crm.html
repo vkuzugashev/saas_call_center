@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Площадка — каталог CRM{% endblock %}
+
+{% block content %}
+{% if platform_admin %}
+<h2>Площадка — каталог CRM</h2>
+<p class="text-muted">Какие CRM доступны компаниям (bitrix24 / amoCRM — seed) и какие переменные каждая требует. Каталог один на все компании — правит только администратор площадки; компании выбирают CRM на «CRM» в консоли и заполняют свои переменные.</p>
+
+<form method="post" action="{{ request.path }}" class="row g-2 mb-3">
+    <input type="hidden" name="action" value="add">
+    <div class="col-auto"><input name="crm_type" class="form-control" placeholder="crm_type (bitrix24)" required pattern="[a-z0-9_]+" title="латиницей, без пробелов"></div>
+    <div class="col-auto"><input name="label" class="form-control" placeholder="Название (Bitrix24)" required></div>
+    <div class="col-auto"><textarea name="variables" class="form-control" placeholder='[{"name":"domain","label":"Домен","type":"text","secret":0}]' rows="1" style="min-width:260px"></textarea></div>
+    <div class="col-auto"><button class="btn btn-primary">Добавить CRM</button></div>
+</form>
+
+<div class="table-responsive"><table class="table table-sm table-hover">
+<thead><tr><th>id</th><th>crm_type</th><th>label</th><th>переменные</th><th>действия</th></tr></thead>
+<tbody>
+{% for r in rows %}<tr>
+    <td>{{ r.id }}</td>
+    <td><code>{{ r.crm_type }}</code></td>
+    <td>{{ r.label }}</td>
+    <td>{% if r.variables %}{% for v in r.variables %}<span class="badge bg-secondary">{{ v.name }}{% if v.secret %} 🔒{% endif %}</span> {% endfor %}{% else %}—{% endif %}</td>
+    <td>
+        <form method="post" action="{{ request.path }}" class="d-inline">
+            <input type="hidden" name="action" value="edit">
+            <input type="hidden" name="id" value="{{ r.id }}">
+            <input name="label" class="form-control form-control-sm d-inline w-auto" value="{{ r.label }}" required>
+            <textarea name="variables" class="form-control form-control-sm d-inline" rows="1" style="min-width:220px">{% if r.variables %}{{ r.variables | tojson }}{% endif %}</textarea>
+            <button class="btn btn-outline-primary btn-sm">Изменить</button>
+        </form>
+        <form method="post" action="{{ request.path }}" class="d-inline" onsubmit="return confirm('Удалить CRM {{ r.label }} из каталога?');">
+            <input type="hidden" name="action" value="delete">
+            <input type="hidden" name="id" value="{{ r.id }}">
+            <button class="btn btn-outline-danger btn-sm">Удалить</button>
+        </form>
+    </td>
+</tr>{% endfor %}
+</tbody></table></div>
+{% else %}
+<div class="alert alert-warning">Каталог CRM доступен только администратору площадки.</div>
+{% endif %}
+{% endblock %}
